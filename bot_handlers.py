@@ -24,16 +24,21 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from typing import Any
 
 from telethon import TelegramClient
 from telethon.errors import (
-    SessionPasswordNeededError,
-    PhoneCodeInvalidError,
-    PhoneCodeExpiredError,
-    PasswordHashInvalidError,
-    FloodWaitError,
+    ApiIdInvalidError,
     AuthKeyUnregisteredError,
+    AuthRestartError,
+    FloodWaitError,
+    PasswordHashInvalidError,
+    PhoneCodeExpiredError,
+    PhoneCodeInvalidError,
+    PhoneNumberBannedError,
+    PhoneNumberInvalidError,
+    SessionPasswordNeededError,
     UserDeactivatedBanError,
 )
 from telethon.sessions import StringSession
@@ -79,8 +84,17 @@ reactor: Reactor = None  # type: ignore[assignment]
 
 
 # ================================================================== #
-#  Temp-client cleanup helper                                         #
+#  Temp-client cleanup & OTP flow helpers                             #
 # ================================================================== #
+
+async def _disconnect_quietly(client: TelegramClient | None) -> None:
+    """Safely disconnect a temporary Telethon client without raising."""
+    if client is not None:
+        try:
+            await asyncio.wait_for(client.disconnect(), timeout=5.0)
+        except Exception:
+            pass
+
 
 async def _cleanup_temp_client(user_id: int) -> None:
     """Disconnect and discard any temporary Telethon client stored in
@@ -89,12 +103,148 @@ async def _cleanup_temp_client(user_id: int) -> None:
     if state is None:
         return
     client: TelegramClient | None = state["data"].pop("_client", None)
-    if client is not None:
-        try:
-            if client.is_connected():
-                await client.disconnect()
-        except Exception:
-            pass
+    await _disconnect_quietly(client)
+
+
+async def _reset_user_state(user_id: int) -> None:
+    """Clean up temp Telethon client, restore any rename exclusion, and pop state."""
+    await _cleanup_temp_client(user_id)
+    state = user_states.pop(user_id, None)
+    if state and state.get("step") == "rename_account":
+        acc_id = state.get("data", {}).get("account_id")
+        if acc_id:
+            reactor.include_account(acc_id)
+
+
+def _sanitize_phone(raw: str | None) -> str | None:
+    """Strip spaces, dashes, and parentheses; validate international +<digits> format."""
+    if not raw:
+        return None
+    cleaned = re.sub(r"[\s\-\(\)]", "", raw.strip())
+    if not re.fullmatch(r"\+\d{6,15}", cleaned):
+        return None
+    return cleaned
+
+
+def _create_temp_client(
+    api_id: int | str, api_hash: str, session_str: str = ""
+) -> TelegramClient:
+    """Build a temporary Telethon client with realistic Desktop parameters so
+    Telegram's anti-spam/login filter does not silently drop OTP delivery."""
+    return TelegramClient(
+        StringSession(session_str) if session_str else StringSession(),
+        int(api_id),
+        api_hash,
+        device_model="Desktop",
+        system_version="Windows 10",
+        app_version="4.16.30-x64",
+        receive_updates=False,
+    )
+
+
+def _describe_code_delivery(sent: Any) -> str:
+    """Return a user-friendly description of where Telegram delivered the OTP."""
+    sent_type = getattr(sent, "type", None)
+    type_name = sent_type.__class__.__name__ if sent_type is not None else "Unknown"
+    mapping = {
+        "SentCodeTypeApp": "📱 Telegram App (check your Telegram messages on another device)",
+        "SentCodeTypeSms": "💬 SMS (check your phone's text messages)",
+        "SentCodeTypeFirebaseSms": "💬 SMS (check your phone's text messages)",
+        "SentCodeTypeFragmentSms": "💬 Fragment SMS",
+        "SentCodeTypeCall": "📞 Phone Call",
+        "SentCodeTypeFlashCall": "📞 Flash Phone Call",
+        "SentCodeTypeMissedCall": "📞 Missed Phone Call",
+        "SentCodeTypeEmailCode": "📧 Email",
+    }
+    return mapping.get(type_name, f"Telegram (`{type_name}`)")
+
+
+def _otp_prompt_text(phone: str, sent: Any, *, resent: bool = False) -> str:
+    """Build the OTP entry prompt with delivery method and anti-expiry instructions."""
+    delivery = _describe_code_delivery(sent)
+    header = "🔄 *OTP Resent!*" if resent else "🔐 *OTP Sent!*"
+    return (
+        f"{header}\n\n"
+        f"• *Phone:* `{phone}`\n"
+        f"• *Delivery:* {delivery}\n\n"
+        "⚠️ *IMPORTANT:* Do *NOT* send the plain code (like `12345`) directly in chat — "
+        "Telegram automatically invalidates login codes shared as plain digits!\n"
+        "Separate the digits with spaces or dashes — e.g. `1 2 3 4 5` or `12-34-5`.\n\n"
+        "💡 _Didn't receive it? Tap 🔄 Resend OTP below, or type /cancel to abort._"
+    )
+
+
+def _otp_kb(resend_cb: str, cancel_cb: str) -> InlineKeyboardMarkup:
+    """Inline keyboard shown during OTP verification (Resend + Cancel)."""
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔄 Resend OTP", callback_data=resend_cb)],
+        [InlineKeyboardButton("❌ Cancel", callback_data=cancel_cb)],
+    ])
+
+
+def _format_otp_error(exc: Exception) -> str:
+    """Return a clear, actionable error message for OTP / auth exceptions."""
+    if isinstance(exc, PhoneNumberInvalidError):
+        return (
+            "❌ *Invalid Phone Number*\n\n"
+            "Telegram rejected this phone number. Make sure it starts with `+` "
+            "and includes the country code (e.g. `+8801712345678`)."
+        )
+    if isinstance(exc, PhoneNumberBannedError):
+        return (
+            "❌ *Phone Number Banned*\n\n"
+            "This phone number is banned by Telegram and cannot be logged in."
+        )
+    if isinstance(exc, ApiIdInvalidError):
+        return (
+            "❌ *Invalid API ID / API Hash*\n\n"
+            "Telegram rejected these API credentials. Double-check your API ID and "
+            "API Hash at https://my.telegram.org."
+        )
+    if isinstance(exc, AuthRestartError):
+        return (
+            "❌ *Authorization Restart Required*\n\n"
+            "Telegram requested a fresh authorization flow. Please try again."
+        )
+    if isinstance(exc, FloodWaitError):
+        return (
+            f"❌ *FloodWait:* Telegram rate-limited this request.\n"
+            f"Please wait *{exc.seconds} seconds* before retrying."
+        )
+    if isinstance(exc, asyncio.TimeoutError):
+        return (
+            "❌ *Connection Timed Out*\n\n"
+            "Could not reach Telegram servers in time. Please try again."
+        )
+    safe_err = str(exc).replace("`", "'")
+    return f"❌ *Failed to send OTP:* `{safe_err}`"
+
+
+async def _resend_otp_code(client: TelegramClient, phone: str) -> Any:
+    """Resend an OTP code on an existing client, trying force_sms=True first
+    and falling back to a fresh send_code_request if SMS resend is unavailable."""
+    if not client.is_connected():
+        await asyncio.wait_for(client.connect(), timeout=_TEL_TIMEOUT)
+    try:
+        return await asyncio.wait_for(
+            client.send_code_request(phone, force_sms=True),
+            timeout=_TEL_TIMEOUT,
+        )
+    except (
+        PhoneNumberInvalidError,
+        PhoneNumberBannedError,
+        ApiIdInvalidError,
+        AuthRestartError,
+        FloodWaitError,
+        asyncio.TimeoutError,
+    ):
+        raise
+    except Exception as e:
+        log.warning("Resend with force_sms=True failed (%s); falling back to standard send_code_request", e)
+        return await asyncio.wait_for(
+            client.send_code_request(phone),
+            timeout=_TEL_TIMEOUT,
+        )
 
 
 # ================================================================== #
@@ -426,13 +576,7 @@ async def cmd_start(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if not _is_authorized(user_id):
         await update.message.reply_text("⛔ You are not authorised to use this bot.")  # type: ignore[union-attr]
         return
-    await _cleanup_temp_client(user_id)
-    state = user_states.get(user_id)
-    if state and state.get("step") == "rename_account":
-        acc_id = state.get("data", {}).get("account_id")
-        if acc_id:
-            reactor.include_account(acc_id)
-    user_states.pop(user_id, None)
+    await _reset_user_state(user_id)
     await update.message.reply_text(  # type: ignore[union-attr]
         "🤖 *Auto-Reaction Bot*\n\nSelect an option:",
         reply_markup=_main_menu_kb(user_id),
@@ -443,13 +587,7 @@ async def cmd_start(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
 async def cmd_cancel(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
     """Cancel any active flow and return to main menu."""
     user_id = update.effective_user.id  # type: ignore[union-attr]
-    await _cleanup_temp_client(user_id)
-    state = user_states.get(user_id)
-    if state and state.get("step") == "rename_account":
-        acc_id = state.get("data", {}).get("account_id")
-        if acc_id:
-            reactor.include_account(acc_id)
-    user_states.pop(user_id, None)
+    await _reset_user_state(user_id)
     await update.message.reply_text(  # type: ignore[union-attr]
         "❌ Cancelled. Tap /start to return to the main menu.",
     )
@@ -610,17 +748,27 @@ async def _route_callback(query: Any, user_id: int, role: str | None, data: str)
     """Inner dispatch – separated so the caller can catch exceptions."""
 
     # Keep state during active input flows.
-    keep = ("acc_add", "acc_master", "acc_rebind", "skip_phone",
-            "ch_add", "em_add", "adm_add",
-            "set_role", "cancel", "instant_react", "stats")
+    keep = (
+        "acc_add",
+        "acc_master",
+        "acc_rebind",
+        "acc_rename",
+        "acc_cancel_rename",
+        "skip_phone",
+        "ch_add",
+        "em_add",
+        "adm_add",
+        "set_role",
+        "cancel",
+        "instant_react",
+        "stats",
+    )
     if not data.startswith(keep):
-        await _cleanup_temp_client(user_id)
-        user_states.pop(user_id, None)
+        await _reset_user_state(user_id)
 
     # ─── Main menu ─────────────────────────────────────────────── #
     if data == "main":
-        await _cleanup_temp_client(user_id)
-        user_states.pop(user_id, None)
+        await _reset_user_state(user_id)
         await query.edit_message_text(
             "🤖 *Auto-Reaction Bot*\n\nSelect an option:",
             reply_markup=_main_menu_kb(user_id),
@@ -638,6 +786,7 @@ async def _route_callback(query: Any, user_id: int, role: str | None, data: str)
 
     # ─── Instant Reaction ─────────────────────────────────────── #
     elif data == "instant_react":
+        await _reset_user_state(user_id)
         user_states[user_id] = {"step": "instant_react", "data": {}}
         await query.edit_message_text(
             "⚡ *Instant Reaction*\n\n"
@@ -771,6 +920,7 @@ async def _route_callback(query: Any, user_id: int, role: str | None, data: str)
         if not _can_manage_accounts(user_id):
             await query.answer("⛔ Admins and Owner only", show_alert=True)
             return
+        await _reset_user_state(user_id)
         user_states[user_id] = {"step": "reg_name", "data": {}}
         await query.edit_message_text(
             "📝 *Register Account — Step 1/4*\n\nSend the *Account Name/Label*:",
@@ -811,6 +961,63 @@ async def _route_callback(query: Any, user_id: int, role: str | None, data: str)
             ),
             parse_mode="Markdown",
         )
+
+    elif data == "acc_add_resend_otp":
+        state = user_states.get(user_id)
+        if not state or state.get("step") != "reg_auto_otp":
+            await query.answer("OTP session expired. Start again.", show_alert=True)
+            return
+        d = state["data"]
+        client: TelegramClient | None = d.get("_client")
+        phone = d.get("phone")
+        if client is None or not phone:
+            await _reset_user_state(user_id)
+            await query.edit_message_text(
+                "❌ *OTP session expired.* Please start again.",
+                reply_markup=InlineKeyboardMarkup([[_back_button("accounts")]]),
+                parse_mode="Markdown",
+            )
+            return
+        await query.edit_message_text(
+            f"🔄 *Resending OTP to* `{phone}`…\nPlease wait ⏳",
+            parse_mode="Markdown",
+        )
+        try:
+            sent = await _resend_otp_code(client, phone)
+            d["phone_code_hash"] = sent.phone_code_hash
+            await query.edit_message_text(
+                _otp_prompt_text(phone, sent, resent=True),
+                reply_markup=_otp_kb("acc_add_resend_otp", "accounts"),
+                parse_mode="Markdown",
+            )
+        except (FloodWaitError, asyncio.TimeoutError) as e:
+            await query.edit_message_text(
+                _format_otp_error(e)
+                + "\n\nYou can still enter a code you received or tap 🔄 Resend OTP later.",
+                reply_markup=_otp_kb("acc_add_resend_otp", "accounts"),
+                parse_mode="Markdown",
+            )
+        except (
+            PhoneNumberInvalidError,
+            PhoneNumberBannedError,
+            ApiIdInvalidError,
+            AuthRestartError,
+        ) as e:
+            log.warning("Auto-gen resend OTP fatal error: %s", e)
+            await _reset_user_state(user_id)
+            await query.edit_message_text(
+                _format_otp_error(e),
+                reply_markup=InlineKeyboardMarkup([[_back_button("accounts")]]),
+                parse_mode="Markdown",
+            )
+        except Exception as e:
+            log.exception("Auto-gen: resend OTP failed")
+            await _reset_user_state(user_id)
+            await query.edit_message_text(
+                _format_otp_error(e),
+                reply_markup=InlineKeyboardMarkup([[_back_button("accounts")]]),
+                parse_mode="Markdown",
+            )
 
     # ─── Account detail ───────────────────────────────────────── #
     elif data.startswith("acc:"):
@@ -931,6 +1138,7 @@ async def _route_callback(query: Any, user_id: int, role: str | None, data: str)
         if not _can_manage_accounts(user_id):
             await query.answer("⛔ Admins and Owner only", show_alert=True)
             return
+        await _reset_user_state(user_id)
         acc_id = data.split(":", 1)[1]
         acc = db.get_account(acc_id)
         if acc is None:
@@ -967,6 +1175,7 @@ async def _route_callback(query: Any, user_id: int, role: str | None, data: str)
         if not _can_manage_accounts(user_id):
             await query.answer("⛔ Admins and Owner only", show_alert=True)
             return
+        await _reset_user_state(user_id)
         acc_id = data.split(":", 1)[1]
         acc = db.get_account(acc_id)
         if acc is None:
@@ -975,6 +1184,9 @@ async def _route_callback(query: Any, user_id: int, role: str | None, data: str)
                 reply_markup=InlineKeyboardMarkup([[_back_button("accounts")]]),
             )
             return
+        if role == "admin" and acc["owner_id"] != user_id:
+            await query.answer("⛔ Not your account", show_alert=True)
+            return
 
         await query.edit_message_text(
             "🔄 *Testing existing session…*\nPlease wait ⏳",
@@ -982,11 +1194,12 @@ async def _route_callback(query: Any, user_id: int, role: str | None, data: str)
         )
 
         # Test the existing session.
+        test_client: TelegramClient | None = None
         try:
-            test_client = TelegramClient(
-                StringSession(acc["session_str"]),
-                int(acc["api_id"]),
+            test_client = _create_temp_client(
+                acc["api_id"],
                 acc["api_hash"],
+                acc.get("session_str") or "",
             )
             await asyncio.wait_for(test_client.connect(), timeout=_TEL_TIMEOUT)
             authorized = await asyncio.wait_for(
@@ -994,7 +1207,8 @@ async def _route_callback(query: Any, user_id: int, role: str | None, data: str)
             )
             if authorized:
                 # Session is still valid!
-                await test_client.disconnect()
+                await _disconnect_quietly(test_client)
+                test_client = None
                 db.update_account_status(acc_id, "active")
                 # Reconnect in reactor if not already connected.
                 if acc_id not in reactor.clients:
@@ -1011,36 +1225,34 @@ async def _route_callback(query: Any, user_id: int, role: str | None, data: str)
                     parse_mode="Markdown",
                 )
                 return
-            # Not authorized — need fresh login.
-            await test_client.disconnect()
         except Exception as e:
             log.debug("Rebind: existing session test failed: %s", e)
-            try:
-                await test_client.disconnect()  # type: ignore[possibly-undefined]
-            except Exception:
-                pass
+        finally:
+            await _disconnect_quietly(test_client)
 
-        # Session is dead. Check if we have a phone number to re-auth.
-        phone = acc.get("phone")
+        # Session is dead. Sanitize and validate stored phone number.
+        raw_phone = acc.get("phone")
+        phone = _sanitize_phone(raw_phone)
         if not phone:
+            msg_detail = (
+                f"stored phone number (`{raw_phone}`) has an invalid format (expected `+<country_code><number>`)"
+                if raw_phone
+                else "no phone number is stored for this account"
+            )
             await query.edit_message_text(
-                "❌ *Session expired* but no phone number is stored for this account.\n\n"
-                "Please delete and re-register the account, or use *🔄 Rebind* "
-                "after adding a phone number.",
+                f"❌ *Session expired* and {msg_detail}.\n\n"
+                "Please delete and re-register the account with a valid international phone number.",
                 reply_markup=InlineKeyboardMarkup([[_back_button(f"acc:{acc_id}")]]),
                 parse_mode="Markdown",
             )
             return
 
-        # Start fresh login flow.
+        # Start fresh login flow with realistic Desktop client parameters.
+        fresh_client: TelegramClient | None = None
         try:
-            fresh_client = TelegramClient(
-                StringSession(),
-                int(acc["api_id"]),
-                acc["api_hash"],
-            )
+            fresh_client = _create_temp_client(acc["api_id"], acc["api_hash"])
             await asyncio.wait_for(fresh_client.connect(), timeout=_TEL_TIMEOUT)
-            await asyncio.wait_for(
+            sent = await asyncio.wait_for(
                 fresh_client.send_code_request(phone), timeout=_TEL_TIMEOUT
             )
 
@@ -1049,30 +1261,97 @@ async def _route_callback(query: Any, user_id: int, role: str | None, data: str)
                 "data": {
                     "account_id": acc_id,
                     "phone": phone,
+                    "phone_code_hash": sent.phone_code_hash,
                     "_client": fresh_client,
                 },
             }
+            fresh_client = None  # ownership transferred to user_states
             await query.edit_message_text(
-                "🔐 *OTP Sent!*\n\n"
-                f"A verification code has been sent to `{phone}`.\n"
-                "Please enter the *OTP code*:\n\n"
-                "💡 _Type /cancel to abort._",
-                reply_markup=InlineKeyboardMarkup(
-                    [[InlineKeyboardButton("❌ Cancel", callback_data=f"acc:{acc_id}")]]
-                ),
+                _otp_prompt_text(phone, sent),
+                reply_markup=_otp_kb("acc_rebind_resend_otp", f"acc:{acc_id}"),
                 parse_mode="Markdown",
             )
-        except FloodWaitError as e:
+        except (
+            PhoneNumberInvalidError,
+            PhoneNumberBannedError,
+            ApiIdInvalidError,
+            AuthRestartError,
+            FloodWaitError,
+            asyncio.TimeoutError,
+        ) as e:
+            log.warning("Rebind: send_code_request error (%s): %s", type(e).__name__, e)
+            await _disconnect_quietly(fresh_client)
             await query.edit_message_text(
-                f"❌ *FloodWait:* please wait {e.seconds} seconds before retrying.",
+                _format_otp_error(e),
                 reply_markup=InlineKeyboardMarkup([[_back_button(f"acc:{acc_id}")]]),
                 parse_mode="Markdown",
             )
         except Exception as e:
             log.exception("Rebind: send_code_request failed")
+            await _disconnect_quietly(fresh_client)
             await query.edit_message_text(
-                f"❌ Failed to send OTP: `{e}`",
+                _format_otp_error(e),
                 reply_markup=InlineKeyboardMarkup([[_back_button(f"acc:{acc_id}")]]),
+                parse_mode="Markdown",
+            )
+
+    # ─── Rebind: Resend OTP ────────────────────────────────────── #
+    elif data == "acc_rebind_resend_otp":
+        state = user_states.get(user_id)
+        if not state or state.get("step") != "rebind_otp":
+            await query.answer("OTP session expired. Start again.", show_alert=True)
+            return
+        d = state["data"]
+        client: TelegramClient | None = d.get("_client")
+        phone = d.get("phone")
+        acc_id = d.get("account_id")
+        back_target = f"acc:{acc_id}" if acc_id else "accounts"
+        if client is None or not phone:
+            await _reset_user_state(user_id)
+            await query.edit_message_text(
+                "❌ *OTP session expired.* Please start rebind again.",
+                reply_markup=InlineKeyboardMarkup([[_back_button(back_target)]]),
+                parse_mode="Markdown",
+            )
+            return
+        await query.edit_message_text(
+            f"🔄 *Resending OTP to* `{phone}`…\nPlease wait ⏳",
+            parse_mode="Markdown",
+        )
+        try:
+            sent = await _resend_otp_code(client, phone)
+            d["phone_code_hash"] = sent.phone_code_hash
+            await query.edit_message_text(
+                _otp_prompt_text(phone, sent, resent=True),
+                reply_markup=_otp_kb("acc_rebind_resend_otp", back_target),
+                parse_mode="Markdown",
+            )
+        except (FloodWaitError, asyncio.TimeoutError) as e:
+            await query.edit_message_text(
+                _format_otp_error(e)
+                + "\n\nYou can still enter a code you received or tap 🔄 Resend OTP later.",
+                reply_markup=_otp_kb("acc_rebind_resend_otp", back_target),
+                parse_mode="Markdown",
+            )
+        except (
+            PhoneNumberInvalidError,
+            PhoneNumberBannedError,
+            ApiIdInvalidError,
+            AuthRestartError,
+        ) as e:
+            log.warning("Rebind resend OTP fatal error: %s", e)
+            await _reset_user_state(user_id)
+            await query.edit_message_text(
+                _format_otp_error(e),
+                reply_markup=InlineKeyboardMarkup([[_back_button(back_target)]]),
+                parse_mode="Markdown",
+            )
+        except Exception as e:
+            log.exception("Rebind: resend OTP failed")
+            await _reset_user_state(user_id)
+            await query.edit_message_text(
+                _format_otp_error(e),
+                reply_markup=InlineKeyboardMarkup([[_back_button(back_target)]]),
                 parse_mode="Markdown",
             )
 
@@ -1081,6 +1360,7 @@ async def _route_callback(query: Any, user_id: int, role: str | None, data: str)
         if not _can_manage_accounts(user_id):
             await query.answer("⛔ Admins and Owner only", show_alert=True)
             return
+        await _reset_user_state(user_id)
 
         await query.edit_message_text(
             "⚡ *Bulk Rebind — Starting…*\n\n"
@@ -1137,6 +1417,7 @@ async def _route_callback(query: Any, user_id: int, role: str | None, data: str)
         if not is_owner:
             await query.answer("⛔ Access Denied: Owner-only feature.", show_alert=True)
             return
+        await _reset_user_state(user_id)
 
         if reactor.is_renaming_all:
             await query.answer("⏳ Bulk renaming is already in progress. Please wait.", show_alert=True)
@@ -1200,6 +1481,7 @@ async def _route_callback(query: Any, user_id: int, role: str | None, data: str)
         if not is_owner:
             await query.answer("⛔ Access Denied: Owner-only feature.", show_alert=True)
             return
+        await _reset_user_state(user_id)
 
         acc_id = data.split(":", 1)[1]
         acc = db.get_account(acc_id)
@@ -1242,10 +1524,8 @@ async def _route_callback(query: Any, user_id: int, role: str | None, data: str)
     # ─── Cancel Single Account Rename ──────────────────────────── #
     elif data.startswith("acc_cancel_rename:"):
         acc_id = data.split(":", 1)[1]
+        await _reset_user_state(user_id)
         reactor.include_account(acc_id)
-        state = user_states.get(user_id)
-        if state and state.get("step") == "rename_account":
-            user_states.pop(user_id, None)
 
         acc = db.get_account(acc_id)
         if acc is None:
@@ -1294,6 +1574,7 @@ async def _route_callback(query: Any, user_id: int, role: str | None, data: str)
         )
 
     elif data == "ch_add":
+        await _reset_user_state(user_id)
         user_states[user_id] = {"step": "add_channel", "data": {}}
         await query.edit_message_text(
             "📡 *Add Channel*\n\n"
@@ -1544,6 +1825,7 @@ async def _route_callback(query: Any, user_id: int, role: str | None, data: str)
         )
 
     elif data == "em_add":
+        await _reset_user_state(user_id)
         user_states[user_id] = {"step": "add_emoji", "data": {}}
         await query.edit_message_text(
             "😀 *Add Emoji*\n\nSend the reaction emoji (e.g. 👍 🔥 ❤️):",
@@ -1595,6 +1877,7 @@ async def _route_callback(query: Any, user_id: int, role: str | None, data: str)
         if not _can_manage_roles(user_id):
             await query.answer("⛔ Owner only", show_alert=True)
             return
+        await _reset_user_state(user_id)
         user_states[user_id] = {"step": "add_role_user", "data": {}}
         await query.edit_message_text(
             "👑 *Add User*\n\nSend the Telegram *User ID* or *@username*:",
@@ -1682,8 +1965,7 @@ async def _route_callback(query: Any, user_id: int, role: str | None, data: str)
 
     # ─── Cancel ────────────────────────────────────────────────── #
     elif data == "cancel":
-        await _cleanup_temp_client(user_id)
-        user_states.pop(user_id, None)
+        await _reset_user_state(user_id)
         await query.edit_message_text(
             "🤖 *Auto-Reaction Bot*\n\nSelect an option:",
             reply_markup=_main_menu_kb(user_id),
@@ -1714,8 +1996,7 @@ async def text_handler(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
         await _route_text(msg, user_id, state)
     except Exception:
         log.exception("Unhandled error in text_handler for user %d", user_id)
-        await _cleanup_temp_client(user_id)
-        user_states.pop(user_id, None)
+        await _reset_user_state(user_id)
         try:
             await msg.reply_text(
                 "❌ Something went wrong. Tap /start to return.",
@@ -1818,87 +2099,125 @@ async def _route_text(msg: Any, user_id: int, state: dict) -> None:  # noqa: C90
 
     # ── Registration: Auto Generator — Phone ───────────────────── #
     elif step == "reg_auto_phone":
-        phone = text.strip()
+        phone = _sanitize_phone(text)
         if not phone:
-            await msg.reply_text("❗ Phone number cannot be empty.")
+            await msg.reply_text(
+                "❗ *Invalid phone number format.*\n\n"
+                "Please include the country code starting with `+`.\n"
+                "Examples: `+8801712345678` or `+1 555-123-4567`",
+                reply_markup=InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("❌ Cancel", callback_data="accounts")]]
+                ),
+                parse_mode="Markdown",
+            )
             return
+        await _cleanup_temp_client(user_id)
         d = state["data"]
         progress = await msg.reply_text(
             f"📲 *Sending OTP to* `{phone}`…\nPlease wait ⏳",
             parse_mode="Markdown",
         )
+        client: TelegramClient | None = None
         try:
-            client = TelegramClient(
-                StringSession(),
-                int(d["api_id"]),
-                d["api_hash"],
-            )
+            client = _create_temp_client(d["api_id"], d["api_hash"])
             await asyncio.wait_for(client.connect(), timeout=_TEL_TIMEOUT)
-            await asyncio.wait_for(
+            sent = await asyncio.wait_for(
                 client.send_code_request(phone), timeout=_TEL_TIMEOUT
             )
             state["data"]["phone"] = phone
+            state["data"]["phone_code_hash"] = sent.phone_code_hash
             state["data"]["_client"] = client
+            client = None  # ownership transferred to user_states
             state["step"] = "reg_auto_otp"
+            prompt_text = _otp_prompt_text(phone, sent)
+            kb = _otp_kb("acc_add_resend_otp", "accounts")
             try:
                 await progress.edit_text(
-                    "🔐 *OTP Sent!*\n\n"
-                    f"A verification code has been sent to `{phone}`.\n"
-                    "Please enter the *OTP code*:\n\n"
-                    "💡 _Type /cancel to abort._",
-                    reply_markup=InlineKeyboardMarkup(
-                        [[InlineKeyboardButton("❌ Cancel", callback_data="accounts")]]
-                    ),
+                    prompt_text,
+                    reply_markup=kb,
                     parse_mode="Markdown",
                 )
             except Exception:
                 await msg.reply_text(
-                    "🔐 *OTP Sent!* Enter the *OTP code*:",
-                    reply_markup=InlineKeyboardMarkup(
-                        [[InlineKeyboardButton("❌ Cancel", callback_data="accounts")]]
-                    ),
+                    prompt_text,
+                    reply_markup=kb,
                     parse_mode="Markdown",
                 )
-        except FloodWaitError as e:
-            await progress.edit_text(
-                f"❌ *FloodWait:* please wait {e.seconds}s before retrying.",
-                reply_markup=InlineKeyboardMarkup([[_back_button("accounts")]]),
-                parse_mode="Markdown",
+        except PhoneNumberInvalidError as e:
+            await _disconnect_quietly(client)
+            err_text = _format_otp_error(e) + "\n\nPlease send the corrected phone number:"
+            kb = InlineKeyboardMarkup(
+                [[InlineKeyboardButton("❌ Cancel", callback_data="accounts")]]
             )
-            user_states.pop(user_id, None)
+            try:
+                await progress.edit_text(err_text, reply_markup=kb, parse_mode="Markdown")
+            except Exception:
+                await msg.reply_text(err_text, reply_markup=kb, parse_mode="Markdown")
+            # Stay on reg_auto_phone so the user can re-enter the phone number.
+        except (
+            PhoneNumberBannedError,
+            ApiIdInvalidError,
+            AuthRestartError,
+            FloodWaitError,
+            asyncio.TimeoutError,
+        ) as e:
+            log.warning("Auto-gen: send_code_request error (%s): %s", type(e).__name__, e)
+            await _disconnect_quietly(client)
+            await _reset_user_state(user_id)
+            err_text = _format_otp_error(e)
+            kb = InlineKeyboardMarkup([[_back_button("accounts")]])
+            try:
+                await progress.edit_text(err_text, reply_markup=kb, parse_mode="Markdown")
+            except Exception:
+                await msg.reply_text(err_text, reply_markup=kb, parse_mode="Markdown")
         except Exception as e:
             log.exception("Auto-gen: send_code_request failed")
+            await _disconnect_quietly(client)
+            await _reset_user_state(user_id)
+            err_text = _format_otp_error(e)
+            kb = InlineKeyboardMarkup([[_back_button("accounts")]])
             try:
-                await progress.edit_text(
-                    f"❌ Failed to send OTP: `{e}`",
-                    reply_markup=InlineKeyboardMarkup([[_back_button("accounts")]]),
-                    parse_mode="Markdown",
-                )
+                await progress.edit_text(err_text, reply_markup=kb, parse_mode="Markdown")
             except Exception:
-                await msg.reply_text(
-                    f"❌ Failed to send OTP: `{e}`",
-                    reply_markup=InlineKeyboardMarkup([[_back_button("accounts")]]),
-                    parse_mode="Markdown",
-                )
-            user_states.pop(user_id, None)
+                await msg.reply_text(err_text, reply_markup=kb, parse_mode="Markdown")
 
     # ── Registration: Auto Generator — OTP ─────────────────────── #
     elif step == "reg_auto_otp":
-        code = text.strip()
-        if not code:
-            await msg.reply_text("❗ OTP code cannot be empty.")
+        clean_code = re.sub(r"\D", "", text)
+        if not clean_code:
+            await msg.reply_text(
+                "❗ Please enter the numeric OTP code separated by spaces or dashes "
+                "(e.g. `1 2 3 4 5` or `12-34-5`).",
+                reply_markup=_otp_kb("acc_add_resend_otp", "accounts"),
+                parse_mode="Markdown",
+            )
             return
         d = state["data"]
-        client: TelegramClient = d["_client"]
-        phone = d["phone"]
+        client: TelegramClient | None = d.get("_client")
+        phone = d.get("phone")
+        phone_code_hash = d.get("phone_code_hash")
+        if client is None or not phone or not phone_code_hash:
+            await _reset_user_state(user_id)
+            await msg.reply_text(
+                "❌ *OTP session expired.* Please start again.",
+                reply_markup=InlineKeyboardMarkup([[_back_button("accounts")]]),
+                parse_mode="Markdown",
+            )
+            return
         try:
+            if not client.is_connected():
+                await asyncio.wait_for(client.connect(), timeout=_TEL_TIMEOUT)
             await asyncio.wait_for(
-                client.sign_in(phone=phone, code=code),
+                client.sign_in(
+                    phone=phone,
+                    code=clean_code,
+                    phone_code_hash=phone_code_hash,
+                ),
                 timeout=_TEL_TIMEOUT,
             )
             # Success — extract session.
             session_str = client.session.save()
-            await client.disconnect()
+            await _disconnect_quietly(client)
             state["data"].pop("_client", None)
             user_states.pop(user_id, None)
             acc = db.add_account(
@@ -1934,19 +2253,34 @@ async def _route_text(msg: Any, user_id: int, state: dict) -> None:  # noqa: C90
                 ),
                 parse_mode="Markdown",
             )
-        except (PhoneCodeInvalidError, PhoneCodeExpiredError) as e:
+        except PhoneCodeInvalidError:
             await msg.reply_text(
-                f"❌ *Invalid or expired OTP code.*\n`{e}`\n\nPlease try again:",
-                reply_markup=InlineKeyboardMarkup(
-                    [[InlineKeyboardButton("❌ Cancel", callback_data="accounts")]]
-                ),
+                "❌ *Invalid OTP code.*\n\n"
+                "Double-check the digits and enter them separated by spaces or dashes "
+                "(e.g. `1 2 3 4 5` or `12-34-5`), or tap *🔄 Resend OTP*:",
+                reply_markup=_otp_kb("acc_add_resend_otp", "accounts"),
                 parse_mode="Markdown",
             )
             # Stay on reg_auto_otp step so user can re-enter.
+        except PhoneCodeExpiredError:
+            await msg.reply_text(
+                "❌ *OTP code expired.*\n\n"
+                "⚠️ Reminder: If you send raw digits directly in Telegram chat, Telegram "
+                "immediately invalidates the code for security.\n"
+                "Tap *🔄 Resend OTP* below to get a fresh code, then send it separated "
+                "with spaces or dashes (e.g. `12-34-5`).",
+                reply_markup=_otp_kb("acc_add_resend_otp", "accounts"),
+                parse_mode="Markdown",
+            )
+        except (FloodWaitError, asyncio.TimeoutError) as e:
+            await msg.reply_text(
+                _format_otp_error(e) + "\n\nPlease try again or tap ❌ Cancel.",
+                reply_markup=_otp_kb("acc_add_resend_otp", "accounts"),
+                parse_mode="Markdown",
+            )
         except Exception as e:
             log.exception("Auto-gen: sign_in failed")
-            await _cleanup_temp_client(user_id)
-            user_states.pop(user_id, None)
+            await _reset_user_state(user_id)
             await msg.reply_text(
                 f"❌ Login failed: `{e}`",
                 reply_markup=InlineKeyboardMarkup([[_back_button("accounts")]]),
@@ -1960,14 +2294,24 @@ async def _route_text(msg: Any, user_id: int, state: dict) -> None:  # noqa: C90
             await msg.reply_text("❗ Password cannot be empty.")
             return
         d = state["data"]
-        client = d["_client"]
+        client = d.get("_client")
+        if client is None:
+            await _reset_user_state(user_id)
+            await msg.reply_text(
+                "❌ *Login session expired.* Please start again.",
+                reply_markup=InlineKeyboardMarkup([[_back_button("accounts")]]),
+                parse_mode="Markdown",
+            )
+            return
         try:
+            if not client.is_connected():
+                await asyncio.wait_for(client.connect(), timeout=_TEL_TIMEOUT)
             await asyncio.wait_for(
                 client.sign_in(password=password),
                 timeout=_TEL_TIMEOUT,
             )
             session_str = client.session.save()
-            await client.disconnect()
+            await _disconnect_quietly(client)
             state["data"].pop("_client", None)
             user_states.pop(user_id, None)
             acc = db.add_account(
@@ -1999,10 +2343,17 @@ async def _route_text(msg: Any, user_id: int, state: dict) -> None:  # noqa: C90
                 parse_mode="Markdown",
             )
             # Stay on reg_auto_2fa step.
+        except (FloodWaitError, asyncio.TimeoutError) as e:
+            await msg.reply_text(
+                _format_otp_error(e) + "\n\nPlease try again or tap ❌ Cancel.",
+                reply_markup=InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("❌ Cancel", callback_data="accounts")]]
+                ),
+                parse_mode="Markdown",
+            )
         except Exception as e:
             log.exception("Auto-gen: 2FA sign_in failed")
-            await _cleanup_temp_client(user_id)
-            user_states.pop(user_id, None)
+            await _reset_user_state(user_id)
             await msg.reply_text(
                 f"❌ 2FA login failed: `{e}`",
                 reply_markup=InlineKeyboardMarkup([[_back_button("accounts")]]),
@@ -2011,22 +2362,43 @@ async def _route_text(msg: Any, user_id: int, state: dict) -> None:  # noqa: C90
 
     # ── Rebind: OTP ────────────────────────────────────────────── #
     elif step == "rebind_otp":
-        code = text.strip()
-        if not code:
-            await msg.reply_text("❗ OTP code cannot be empty.")
-            return
         d = state["data"]
-        client = d["_client"]
-        phone = d["phone"]
-        acc_id = d["account_id"]
+        acc_id = d.get("account_id")
+        back_target = f"acc:{acc_id}" if acc_id else "accounts"
+        clean_code = re.sub(r"\D", "", text)
+        if not clean_code:
+            await msg.reply_text(
+                "❗ Please enter the numeric OTP code separated by spaces or dashes "
+                "(e.g. `1 2 3 4 5` or `12-34-5`).",
+                reply_markup=_otp_kb("acc_rebind_resend_otp", back_target),
+                parse_mode="Markdown",
+            )
+            return
+        client = d.get("_client")
+        phone = d.get("phone")
+        phone_code_hash = d.get("phone_code_hash")
+        if client is None or not phone or not phone_code_hash or not acc_id:
+            await _reset_user_state(user_id)
+            await msg.reply_text(
+                "❌ *OTP session expired.* Please start rebind again.",
+                reply_markup=InlineKeyboardMarkup([[_back_button(back_target)]]),
+                parse_mode="Markdown",
+            )
+            return
         try:
+            if not client.is_connected():
+                await asyncio.wait_for(client.connect(), timeout=_TEL_TIMEOUT)
             await asyncio.wait_for(
-                client.sign_in(phone=phone, code=code),
+                client.sign_in(
+                    phone=phone,
+                    code=clean_code,
+                    phone_code_hash=phone_code_hash,
+                ),
                 timeout=_TEL_TIMEOUT,
             )
             # Success — extract session.
             session_str = client.session.save()
-            await client.disconnect()
+            await _disconnect_quietly(client)
             state["data"].pop("_client", None)
             user_states.pop(user_id, None)
             db.update_account_session(acc_id, session_str)
@@ -2055,18 +2427,33 @@ async def _route_text(msg: Any, user_id: int, state: dict) -> None:  # noqa: C90
                 ),
                 parse_mode="Markdown",
             )
-        except (PhoneCodeInvalidError, PhoneCodeExpiredError) as e:
+        except PhoneCodeInvalidError:
             await msg.reply_text(
-                f"❌ *Invalid or expired OTP code.*\n`{e}`\n\nPlease try again:",
-                reply_markup=InlineKeyboardMarkup(
-                    [[InlineKeyboardButton("❌ Cancel", callback_data=f"acc:{acc_id}")]]
-                ),
+                "❌ *Invalid OTP code.*\n\n"
+                "Double-check the digits and enter them separated by spaces or dashes "
+                "(e.g. `1 2 3 4 5` or `12-34-5`), or tap *🔄 Resend OTP*:",
+                reply_markup=_otp_kb("acc_rebind_resend_otp", f"acc:{acc_id}"),
+                parse_mode="Markdown",
+            )
+        except PhoneCodeExpiredError:
+            await msg.reply_text(
+                "❌ *OTP code expired.*\n\n"
+                "⚠️ Reminder: If you send raw digits directly in Telegram chat, Telegram "
+                "immediately invalidates the code for security.\n"
+                "Tap *🔄 Resend OTP* below to get a fresh code, then send it separated "
+                "with spaces or dashes (e.g. `12-34-5`).",
+                reply_markup=_otp_kb("acc_rebind_resend_otp", f"acc:{acc_id}"),
+                parse_mode="Markdown",
+            )
+        except (FloodWaitError, asyncio.TimeoutError) as e:
+            await msg.reply_text(
+                _format_otp_error(e) + "\n\nPlease try again or tap ❌ Cancel.",
+                reply_markup=_otp_kb("acc_rebind_resend_otp", f"acc:{acc_id}"),
                 parse_mode="Markdown",
             )
         except Exception as e:
             log.exception("Rebind: sign_in failed")
-            await _cleanup_temp_client(user_id)
-            user_states.pop(user_id, None)
+            await _reset_user_state(user_id)
             await msg.reply_text(
                 f"❌ Login failed: `{e}`",
                 reply_markup=InlineKeyboardMarkup([[_back_button(f"acc:{acc_id}")]]),
@@ -2080,15 +2467,26 @@ async def _route_text(msg: Any, user_id: int, state: dict) -> None:  # noqa: C90
             await msg.reply_text("❗ Password cannot be empty.")
             return
         d = state["data"]
-        client = d["_client"]
-        acc_id = d["account_id"]
+        client = d.get("_client")
+        acc_id = d.get("account_id")
+        back_target = f"acc:{acc_id}" if acc_id else "accounts"
+        if client is None or not acc_id:
+            await _reset_user_state(user_id)
+            await msg.reply_text(
+                "❌ *Login session expired.* Please start rebind again.",
+                reply_markup=InlineKeyboardMarkup([[_back_button(back_target)]]),
+                parse_mode="Markdown",
+            )
+            return
         try:
+            if not client.is_connected():
+                await asyncio.wait_for(client.connect(), timeout=_TEL_TIMEOUT)
             await asyncio.wait_for(
                 client.sign_in(password=password),
                 timeout=_TEL_TIMEOUT,
             )
             session_str = client.session.save()
-            await client.disconnect()
+            await _disconnect_quietly(client)
             state["data"].pop("_client", None)
             user_states.pop(user_id, None)
             db.update_account_session(acc_id, session_str)
@@ -2113,24 +2511,30 @@ async def _route_text(msg: Any, user_id: int, state: dict) -> None:  # noqa: C90
                 ),
                 parse_mode="Markdown",
             )
+        except (FloodWaitError, asyncio.TimeoutError) as e:
+            await msg.reply_text(
+                _format_otp_error(e) + "\n\nPlease try again or tap ❌ Cancel.",
+                reply_markup=InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("❌ Cancel", callback_data=f"acc:{acc_id}")]]
+                ),
+                parse_mode="Markdown",
+            )
         except Exception as e:
             log.exception("Rebind: 2FA sign_in failed")
-            await _cleanup_temp_client(user_id)
-            user_states.pop(user_id, None)
+            await _reset_user_state(user_id)
             await msg.reply_text(
                 f"❌ 2FA login failed: `{e}`",
                 reply_markup=InlineKeyboardMarkup([[_back_button(f"acc:{acc_id}")]]),
                 parse_mode="Markdown",
             )
 
-  # ── Rename Account (Owner Only) ────────────────────────────── #
+    # ── Rename Account (Owner Only) ────────────────────────────── #
     elif step == "rename_account":
-        # Ensure role is retrieved from database or helper before checking
-        role = db.get_user_role(user_id) or "user"
+        role = _get_role(user_id)
         is_owner = (role == "owner") or _is_permanent_owner(user_id)
-        
+
         if not is_owner:
-            user_states.pop(user_id, None)
+            await _reset_user_state(user_id)
             await msg.reply_text("⛔ Owner only.")
             return
 

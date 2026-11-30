@@ -227,10 +227,12 @@ class Reactor:
         self._processed: OrderedDict[tuple[int, int], None] = OrderedDict()
         self._dedup_lock = asyncio.Lock()
 
-        # Per-account reaction dedup: (acc_id, chat_id, msg_id).
+        # Per-account reaction dedup: (acc_id, chat_id, msg_id) → None.
+        # Bounded OrderedDict (FIFO eviction capped at _MAX_PROCESSED) so
+        # long-running deployments never suffer unbounded memory growth.
         # Once an account has reacted to a post, it is never sent again
         # (prevents toggling / overwriting / removing reactions).
-        self._reacted: set[tuple[str, int, int]] = set()
+        self._reacted: OrderedDict[tuple[str, int, int], None] = OrderedDict()
 
         # Semaphore that caps concurrent sweep tasks.
         self._sweep_sem = asyncio.Semaphore(_MAX_CONCURRENT_SWEEPS)
@@ -402,6 +404,12 @@ class Reactor:
             )
             self.db.update_account_status(account["id"], "failed")
 
+    def _mark_reacted(self, key: tuple[str, int, int]) -> None:
+        """Record a per-account reaction key with bounded FIFO eviction."""
+        self._reacted[key] = None
+        while len(self._reacted) > _MAX_PROCESSED:
+            self._reacted.popitem(last=False)
+
     async def add_client(self, account: dict) -> None:
         """Create a Telethon client, connect it.
 
@@ -411,6 +419,11 @@ class Reactor:
         """
         acc_id = account["id"]
         is_master = account.get("is_master", False)
+
+        # Clean up any previously registered client for the same account ID.
+        if acc_id in self.clients:
+            await self.remove_client(acc_id)
+
         session = StringSession(account["session_str"])
         client = TelegramClient(
             session,
@@ -419,15 +432,25 @@ class Reactor:
             receive_updates=is_master,  # only master needs updates
         )
 
-        await asyncio.wait_for(client.connect(), timeout=_RPC_TIMEOUT)
+        try:
+            await asyncio.wait_for(client.connect(), timeout=_RPC_TIMEOUT)
 
-        if not await asyncio.wait_for(
-            client.is_user_authorized(), timeout=_RPC_TIMEOUT
-        ):
-            log.warning("Account %s (%s) is not authorised.", account["name"], acc_id)
-            self.db.update_account_status(acc_id, "failed")
-            await client.disconnect()
-            return
+            if not await asyncio.wait_for(
+                client.is_user_authorized(), timeout=_RPC_TIMEOUT
+            ):
+                log.warning("Account %s (%s) is not authorised.", account["name"], acc_id)
+                self.db.update_account_status(acc_id, "failed")
+                try:
+                    await asyncio.wait_for(client.disconnect(), timeout=5.0)
+                except Exception:
+                    pass
+                return
+        except Exception:
+            try:
+                await asyncio.wait_for(client.disconnect(), timeout=5.0)
+            except Exception:
+                pass
+            raise
 
         # Master-specific setup.
         if is_master:
@@ -1143,27 +1166,38 @@ class Reactor:
         if not acc.get("session_str"):
             return False
 
+        client: TelegramClient | None = None
         try:
             session = StringSession(acc["session_str"])
             client = TelegramClient(
                 session,
                 int(acc["api_id"]),
                 acc["api_hash"],
-                receive_updates=(acc_id == self.master_id),
+                receive_updates=False,
             )
             await asyncio.wait_for(client.connect(), timeout=_RPC_TIMEOUT)
 
-            if not await asyncio.wait_for(
+            authorized = await asyncio.wait_for(
                 client.is_user_authorized(), timeout=_RPC_TIMEOUT
-            ):
-                await client.disconnect()
-                return False
+            )
+        except _AUTH_FATAL_ERRORS:
+            log.debug("auto_rebind: session permanently dead for %s", acc_id[:8])
+            return False
+        except Exception as e:
+            log.debug("auto_rebind: failed for %s: %s", acc_id[:8], e)
+            return False
+        finally:
+            if client is not None:
+                try:
+                    await asyncio.wait_for(client.disconnect(), timeout=5.0)
+                except Exception:
+                    pass
 
-            # Session is valid — disconnect the temp client and
-            # let add_client() do the full setup.
-            await client.disconnect()
+        if not authorized:
+            return False
 
-            # Re-add through the normal path.
+        try:
+            # Session is valid — re-add through the normal path.
             await self.add_client(acc)
             self.db.update_account_status(acc_id, "active")
 
@@ -1617,22 +1651,23 @@ class Reactor:
                 await asyncio.sleep(_KEEPALIVE_INTERVAL)
 
                 # Prioritise master reconnection.
-                if self.master_id and self.master_id in self.clients:
-                    mc = self.clients[self.master_id]
+                mid = self.master_id
+                if mid and mid in self.clients:
+                    mc = self.clients[mid]
                     try:
                         if not mc.is_connected():
                             log.warning(
                                 "Keepalive: MASTER %s disconnected – reconnecting.",
-                                self.master_id[:8],
+                                mid[:8],
                             )
-                            acc = self.db.get_account(self.master_id)
-                            await self.remove_client(self.master_id)
+                            acc = self.db.get_account(mid)
+                            await self.remove_client(mid)
                             if acc and acc["status"] == "active":
                                 await self._safe_add_client(acc)
                     except asyncio.CancelledError:
                         raise
                     except Exception:
-                        log.exception("Keepalive: error for master %s", self.master_id[:8])
+                        log.exception("Keepalive: error for master %s", mid[:8])
 
                 # Check workers.
                 for acc_id, client in list(self.clients.items()):
@@ -1678,11 +1713,10 @@ class Reactor:
     async def _run_health_check(self) -> None:
         """Probe each connected client and try to reconnect DB-active but
         disconnected accounts."""
-        if not self.clients:
-            log.info("Health check – no clients to probe, skipping.")
-            return
-
-        log.info("Health check – probing %d connected clients …", len(self.clients))
+        if self.clients:
+            log.info("Health check – probing %d connected clients …", len(self.clients))
+        else:
+            log.info("Health check – no connected clients; checking DB-active accounts for recovery …")
 
         for acc_id, client in list(self.clients.items()):
             try:
@@ -2146,7 +2180,7 @@ class Reactor:
                             shuffle=False,
                         )
                         if result is not None:
-                            self._reacted.add(react_key)
+                            self._mark_reacted(react_key)
                             succeeded.add(acc_id)
                             self._log_outcome(chat_id, msg_id, acc_id, "success")
                         else:
@@ -2623,7 +2657,7 @@ class Reactor:
                         shuffle=False,
                     )
                     if result:
-                        self._reacted.add(ir_key)
+                        self._mark_reacted(ir_key)
                         log.info(
                             "Instant: %s reacted with %s", acc_id[:8], result
                         )
