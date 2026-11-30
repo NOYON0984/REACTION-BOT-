@@ -82,6 +82,22 @@ from telethon.tl.types import (
     ReactionEmoji,
 )
 
+from config import (
+    ADAPTIVE_BACKOFF_MAX_MULT,
+    ADAPTIVE_STRESS_HALFLIFE,
+    BATCH_PAUSE_EVERY,
+    BATCH_PAUSE_MAX,
+    BATCH_PAUSE_MIN,
+    NATURAL_PACING_ENABLED,
+    REACT_DELAY_MAX,
+    REACT_DELAY_MIN,
+    READ_PAUSE_MAX,
+    READ_PAUSE_MIN,
+    VIEW_DELAY_MAX,
+    VIEW_DELAY_MIN,
+    get_client_profile,
+)
+
 if TYPE_CHECKING:
     from telegram import Bot
     from database import Database
@@ -108,12 +124,6 @@ _MAX_RETRY_BACKOFF = 60.0
 
 # Timeout (seconds) for a single Telethon RPC call.
 _RPC_TIMEOUT = 15.0
-
-# Consistent Desktop client fingerprint (matches Auto Session Generator / Rebind
-# so Telegram does not see a sudden device-fingerprint jump right after login).
-_CLIENT_DEVICE_MODEL = "Desktop"
-_CLIENT_SYSTEM_VERSION = "Windows 10"
-_CLIENT_APP_VERSION = "4.16.30-x64"
 
 # How often (seconds) the keepalive loop checks client connectivity.
 _KEEPALIVE_INTERVAL = 60
@@ -245,6 +255,11 @@ class Reactor:
 
         # Per-account flood cooldown: account_id → earliest-allowed monotonic ts.
         self._cooldowns: dict[str, float] = {}
+
+        # Per-account adaptive stress tracker: account_id → (stress_score, last_ts).
+        # Accounts that recently hit FloodWait or transient timeouts automatically
+        # get a slower, safer delay multiplier on subsequent sweeps.
+        self._account_stress: dict[str, tuple[float, float]] = {}
 
         # Peer cache: (account_id, chat_id) → resolved InputPeer.
         self._peer_cache: dict[tuple[str, int], object] = {}
@@ -394,6 +409,7 @@ class Reactor:
             await self.remove_client(acc_id)
 
         self._peer_cache.clear()
+        self._account_stress.clear()
         log.info("Reactor stopped.")
 
     # ================================================================ #
@@ -415,6 +431,98 @@ class Reactor:
         self._reacted[key] = None
         while len(self._reacted) > _MAX_PROCESSED:
             self._reacted.popitem(last=False)
+
+    # ── Adaptive flood/transient stress & natural pacing helpers ───── #
+
+    def _decayed_stress(self, acc_id: str, now: float | None = None) -> float:
+        entry = self._account_stress.get(acc_id)
+        if entry is None:
+            return 0.0
+        score, last_ts = entry
+        if score <= 0.0:
+            return 0.0
+        cur = time.monotonic() if now is None else now
+        elapsed = max(0.0, cur - last_ts)
+        if elapsed <= 0.0:
+            return score
+        decayed = score * (0.5 ** (elapsed / ADAPTIVE_STRESS_HALFLIFE))
+        return 0.0 if decayed < 0.02 else decayed
+
+    def _record_account_stress(self, acc_id: str, delta: float) -> None:
+        """Increase adaptive stress for *acc_id* after FloodWait or transient errors."""
+        now = time.monotonic()
+        current = self._decayed_stress(acc_id, now=now)
+        updated = min(4.0, current + max(0.0, delta))
+        self._account_stress[acc_id] = (updated, now)
+        log.debug(
+            "Adaptive pacing: stress for %s updated %.2f -> %.2f (mult=%.2fx)",
+            acc_id[:8],
+            current,
+            updated,
+            self._get_pacing_multiplier(acc_id),
+        )
+
+    def _record_account_success(self, acc_id: str) -> None:
+        """Gently relax adaptive stress after a clean reaction."""
+        if acc_id not in self._account_stress:
+            return
+        now = time.monotonic()
+        current = self._decayed_stress(acc_id, now=now)
+        updated = max(0.0, current * 0.75 - 0.15)
+        if updated < 0.02:
+            self._account_stress.pop(acc_id, None)
+        else:
+            self._account_stress[acc_id] = (updated, now)
+
+    def _get_pacing_multiplier(self, acc_id: str | None) -> float:
+        """Return the adaptive delay multiplier (>= 1.0) for *acc_id*."""
+        if not acc_id or not NATURAL_PACING_ENABLED:
+            return 1.0
+        stress = self._decayed_stress(acc_id)
+        if stress <= 0.0:
+            return 1.0
+        return min(ADAPTIVE_BACKOFF_MAX_MULT, 1.0 + 0.35 * stress)
+
+    async def _natural_sleep(
+        self, low: float, high: float, acc_id: str | None = None
+    ) -> None:
+        """Sleep for a jittered human-like duration scaled by per-account stress."""
+        base = random.uniform(low, max(low, high))
+        delay = base * self._get_pacing_multiplier(acc_id)
+        if delay > 0:
+            await asyncio.sleep(delay)
+
+    async def _maybe_batch_pause(
+        self, processed_idx: int, total_items: int, batch_every: int
+    ) -> None:
+        """Insert an occasional longer natural pause every few accounts in larger sweeps."""
+        if (
+            not NATURAL_PACING_ENABLED
+            or batch_every <= 0
+            or processed_idx <= 0
+            or processed_idx >= total_items
+            or processed_idx % batch_every != 0
+        ):
+            return
+        if BATCH_PAUSE_MAX <= 0:
+            return
+        pause = random.uniform(BATCH_PAUSE_MIN, BATCH_PAUSE_MAX)
+        log.debug(
+            "Natural pacing: batch breather %.2fs after %d/%d accounts",
+            pause,
+            processed_idx,
+            total_items,
+        )
+        await asyncio.sleep(pause)
+
+    @staticmethod
+    def _pick_batch_interval() -> int:
+        """Pick a slightly varied batch breather cadence per sweep."""
+        if not NATURAL_PACING_ENABLED or BATCH_PAUSE_EVERY <= 0:
+            return 0
+        low = max(2, BATCH_PAUSE_EVERY - 1)
+        high = BATCH_PAUSE_EVERY + 1
+        return random.randint(low, high)
 
     async def add_client(self, account: dict) -> None:
         """Create a Telethon client, connect it.
@@ -439,15 +547,27 @@ class Reactor:
         if acc_id in self.clients:
             await self.remove_client(acc_id)
 
+        profile = get_client_profile(
+            phone=account.get("phone"),
+            api_id=api_id,
+            account_id=acc_id,
+        )
         session = StringSession(session_str)
         client = TelegramClient(
             session,
             api_id,
             api_hash,
-            device_model=_CLIENT_DEVICE_MODEL,
-            system_version=_CLIENT_SYSTEM_VERSION,
-            app_version=_CLIENT_APP_VERSION,
             receive_updates=is_master,  # only master needs updates
+            **profile,
+        )
+        log.debug(
+            "Client profile for %s (%s): %s / %s / %s (%s)",
+            account["name"],
+            acc_id[:8],
+            profile["device_model"],
+            profile["system_version"],
+            profile["app_version"],
+            profile["system_lang_code"],
         )
 
         try:
@@ -546,6 +666,7 @@ class Reactor:
         stale = [k for k in self._peer_cache if k[0] == account_id]
         for k in stale:
             del self._peer_cache[k]
+        self._account_stress.pop(account_id, None)
 
     # ================================================================ #
     #  Entity pre-caching — force Telethon to subscribe to channels   #
@@ -971,6 +1092,7 @@ class Reactor:
                 )
                 return ("failed", "access_hash missing for raw numeric ID")
             except FloodWaitError as e:
+                self._record_account_stress(acc_id, 1.5 if e.seconds >= 30 else 1.0)
                 wait_time = min(e.seconds, 30)
                 log.warning(
                     "Join FloodWait: %s must wait %ds on %s (attempt %d/%d)",
@@ -1192,15 +1314,18 @@ class Reactor:
 
         client: TelegramClient | None = None
         try:
+            profile = get_client_profile(
+                phone=acc.get("phone"),
+                api_id=api_id,
+                account_id=acc_id,
+            )
             session = StringSession(session_str)
             client = TelegramClient(
                 session,
                 api_id,
                 api_hash,
-                device_model=_CLIENT_DEVICE_MODEL,
-                system_version=_CLIENT_SYSTEM_VERSION,
-                app_version=_CLIENT_APP_VERSION,
                 receive_updates=False,
+                **profile,
             )
             await asyncio.wait_for(client.connect(), timeout=_RPC_TIMEOUT)
 
@@ -1875,12 +2000,14 @@ class Reactor:
         emojis: list[str],
         acc_label: str,
         shuffle: bool = False,
+        acc_id: str | None = None,
     ) -> str | None:
         """Try to send a reaction using each emoji in *emojis* until one succeeds.
 
         Sequence strictly enforces:
         1. Trigger view increment request so Telegram registers a unique view.
-        2. Immediately follow with SendReactionRequest.
+        2. Brief human-like reading pause before reacting.
+        3. Follow with SendReactionRequest.
 
         Returns the successful emoji string, or ``None`` if all failed.
 
@@ -1893,7 +2020,11 @@ class Reactor:
         # 1) Trigger the view increment signal
         await self._send_view_increment(client, peer, msg_id, acc_label)
 
-        # 2) Follow with reaction request
+        # 2) Short human-like reading pause between viewing and reacting
+        if NATURAL_PACING_ENABLED and READ_PAUSE_MAX > 0:
+            await self._natural_sleep(READ_PAUSE_MIN, READ_PAUSE_MAX, acc_id=acc_id)
+
+        # 3) Follow with reaction request
         candidates = list(emojis)
         if shuffle:
             random.shuffle(candidates)
@@ -2044,8 +2175,10 @@ class Reactor:
 
             target_views = max(1, min(total_workers, round(total_workers * (view_pct / 100.0))))
 
-            # Select exact number of worker accounts randomly from pool
+            # Select exact number of worker accounts randomly from pool and shuffle order
+            random.shuffle(worker_items)
             selected_view_accounts = random.sample(worker_items, target_views)
+            random.shuffle(selected_view_accounts)
 
             log.info(
                 "Sweep %s/%s [%s]: random_view=%s -> %d%% views (%d/%d workers)",
@@ -2058,18 +2191,30 @@ class Reactor:
                 total_workers,
             )
 
-            # Ensure accounts are joined and trigger view increments
+            # Ensure accounts are joined and trigger view increments with natural pacing
             viewed_accounts: list[tuple[str, TelegramClient]] = []
-            for acc_id, client in selected_view_accounts:
+            view_batch_every = self._pick_batch_interval()
+            for idx, (acc_id, client) in enumerate(selected_view_accounts, 1):
                 acc_label = acc_id[:8]
                 try:
+                    if NATURAL_PACING_ENABLED:
+                        await self._natural_sleep(0.15, 0.45, acc_id=acc_id)
                     await self._join_client_to_channel(acc_id, client, chat_id)
                     peer = await self._resolve_peer(acc_id, client, chat_id)
                     await self._send_view_increment(client, peer, msg_id, acc_label=acc_label)
                     viewed_accounts.append((acc_id, client))
+                except FloodWaitError as e:
+                    self._cooldowns[acc_id] = time.monotonic() + e.seconds
+                    self._record_account_stress(acc_id, 1.5 if e.seconds >= 30 else 1.0)
+                    log.debug("View FloodWait %ds for %s on %s/%s", e.seconds, acc_label, chat_id, msg_id)
+                except (asyncio.TimeoutError, ConnectionError, OSError) as e:
+                    self._record_account_stress(acc_id, 0.5)
+                    log.debug("View transient error for %s on %s/%s: %s", acc_label, chat_id, msg_id, e)
                 except Exception as e:
                     log.debug("View increment failed for %s on %s/%s: %s", acc_label, chat_id, msg_id, e)
-                await asyncio.sleep(random.uniform(0.3, 0.8))
+                if idx < len(selected_view_accounts):
+                    await self._natural_sleep(VIEW_DELAY_MIN, VIEW_DELAY_MAX, acc_id=acc_id)
+                    await self._maybe_batch_pause(idx, len(selected_view_accounts), view_batch_every)
 
             if not viewed_accounts:
                 viewed_accounts = selected_view_accounts
@@ -2085,10 +2230,15 @@ class Reactor:
             # ── Step C: Strict Viewer Invariant (reactions <= views) ─────
             actual_reacts = min(target_reacts, len(viewed_accounts))
             selected_react_accounts = random.sample(viewed_accounts, actual_reacts)
+            random.shuffle(selected_react_accounts)
 
             if not self.allowed_emojis:
                 log.debug("Sweep %s/%s: No emojis configured – views sent, reactions skipped", chat_id, msg_id)
                 return
+
+            # Brief natural browsing pause between viewing wave and reaction wave
+            if NATURAL_PACING_ENABLED:
+                await asyncio.sleep(random.uniform(0.6, 1.6))
 
             log.info(
                 "Sweep %s/%s [%s]: random_react=%s -> %d%% reactions (%d workers from %d viewers)",
@@ -2109,6 +2259,7 @@ class Reactor:
             circuit_broken: set[str] = set()  # auto-deactivated accounts
             retry_round = 0
             backoff = _INITIAL_RETRY_BACKOFF
+            react_batch_every = self._pick_batch_interval()
 
             while pending and retry_round <= _MAX_SWEEP_RETRIES:
                 if retry_round > 0:
@@ -2125,9 +2276,10 @@ class Reactor:
                     backoff = min(backoff * 2, _MAX_RETRY_BACKOFF)
 
                 round_targets = list(pending)
+                random.shuffle(round_targets)
                 round_failures: set[str] = set()
 
-                for acc_id in round_targets:
+                for idx, acc_id in enumerate(round_targets, 1):
                     client = self.clients.get(acc_id)
                     if client is None or not client.is_connected():
                         attempt_counts[acc_id] = attempt_counts.get(acc_id, 0) + 1
@@ -2205,9 +2357,11 @@ class Reactor:
                             emojis=candidate_emojis,
                             acc_label=acc_label,
                             shuffle=False,
+                            acc_id=acc_id,
                         )
                         if result is not None:
                             self._mark_reacted(react_key)
+                            self._record_account_success(acc_id)
                             succeeded.add(acc_id)
                             self._log_outcome(chat_id, msg_id, acc_id, "success")
                         else:
@@ -2227,6 +2381,7 @@ class Reactor:
 
                     except FloodWaitError as e:
                         self._cooldowns[acc_id] = time.monotonic() + e.seconds
+                        self._record_account_stress(acc_id, 1.5 if e.seconds >= 30 else 1.0)
                         attempt_counts[acc_id] = attempt_counts.get(acc_id, 0) + 1
                         if attempt_counts[acc_id] >= _MAX_ACCOUNT_ATTEMPTS:
                             log.warning(
@@ -2303,6 +2458,7 @@ class Reactor:
                         )
 
                     except (asyncio.TimeoutError, ConnectionError, OSError) as e:
+                        self._record_account_stress(acc_id, 0.5)
                         attempt_counts[acc_id] = attempt_counts.get(acc_id, 0) + 1
                         if attempt_counts[acc_id] >= _MAX_ACCOUNT_ATTEMPTS:
                             log.warning(
@@ -2379,8 +2535,10 @@ class Reactor:
                             )
                             round_failures.add(acc_id)
 
-                    # Micro-staggered jitter delay between worker reaction requests (Rate-Limit Safety)
-                    await asyncio.sleep(random.uniform(0.8, 2.2))
+                    # Micro-staggered adaptive jitter delay + occasional batch pause
+                    if idx < len(round_targets):
+                        await self._natural_sleep(REACT_DELAY_MIN, REACT_DELAY_MAX, acc_id=acc_id)
+                        await self._maybe_batch_pause(idx, len(round_targets), react_batch_every)
 
                 # Update the pending set for the next round.
                 excluded = succeeded | permanently_failed | circuit_broken
@@ -2555,15 +2713,19 @@ class Reactor:
                 msg_id=msg_id,
                 emojis=emojis,
                 acc_label=account_id[:8],
+                acc_id=account_id,
             )
             if result:
+                self._record_account_success(account_id)
                 return f"✅ Reacted with {result} successfully!"
             return "❌ All emojis failed for this post."
 
         except FloodWaitError as e:
             self._cooldowns[account_id] = time.monotonic() + e.seconds
+            self._record_account_stress(account_id, 1.5 if e.seconds >= 30 else 1.0)
             return f"❌ FloodWait: please wait {e.seconds}s."
         except asyncio.TimeoutError:
+            self._record_account_stress(account_id, 0.5)
             return "❌ Request timed out."
         except Exception as e:
             return f"❌ Reaction failed: `{e}`"
@@ -2599,6 +2761,7 @@ class Reactor:
         circuit_broken: dict[str, str] = {}      # acc_id → reason
         retry_round = 0
         backoff = _INITIAL_RETRY_BACKOFF
+        instant_batch_every = self._pick_batch_interval()
 
         while pending and retry_round <= _MAX_SWEEP_RETRIES:
             if retry_round > 0:
@@ -2611,9 +2774,10 @@ class Reactor:
                 backoff = min(backoff * 2, _MAX_RETRY_BACKOFF)
 
             round_targets = list(pending)
+            random.shuffle(round_targets)
             round_failures: set[str] = set()
 
-            for acc_id in round_targets:
+            for idx, acc_id in enumerate(round_targets, 1):
                 client = self.clients.get(acc_id)
                 if client is None or not client.is_connected():
                     attempt_counts[acc_id] = attempt_counts.get(acc_id, 0) + 1
@@ -2682,9 +2846,11 @@ class Reactor:
                         emojis=candidate_emojis,
                         acc_label=acc_id[:8],
                         shuffle=False,
+                        acc_id=acc_id,
                     )
                     if result:
                         self._mark_reacted(ir_key)
+                        self._record_account_success(acc_id)
                         log.info(
                             "Instant: %s reacted with %s", acc_id[:8], result
                         )
@@ -2694,6 +2860,7 @@ class Reactor:
 
                 except FloodWaitError as e:
                     self._cooldowns[acc_id] = time.monotonic() + e.seconds
+                    self._record_account_stress(acc_id, 1.5 if e.seconds >= 30 else 1.0)
                     attempt_counts[acc_id] = attempt_counts.get(acc_id, 0) + 1
                     if attempt_counts[acc_id] >= _MAX_ACCOUNT_ATTEMPTS:
                         self.db.update_account_status(acc_id, "failed")
@@ -2751,6 +2918,7 @@ class Reactor:
                     permanently_failed[acc_id] = str(e)
 
                 except (asyncio.TimeoutError, ConnectionError, OSError) as e:
+                    self._record_account_stress(acc_id, 0.5)
                     attempt_counts[acc_id] = attempt_counts.get(acc_id, 0) + 1
                     if attempt_counts[acc_id] >= _MAX_ACCOUNT_ATTEMPTS:
                         self.db.update_account_status(acc_id, "failed")
@@ -2803,8 +2971,10 @@ class Reactor:
                         )
                         round_failures.add(acc_id)
 
-                # Micro-staggered jitter delay between worker requests (Rate-Limit Safety)
-                await asyncio.sleep(random.uniform(0.8, 2.2))
+                # Micro-staggered adaptive jitter delay + occasional batch pause
+                if idx < len(round_targets):
+                    await self._natural_sleep(REACT_DELAY_MIN, REACT_DELAY_MAX, acc_id=acc_id)
+                    await self._maybe_batch_pause(idx, len(round_targets), instant_batch_every)
 
             excluded = (
                 succeeded

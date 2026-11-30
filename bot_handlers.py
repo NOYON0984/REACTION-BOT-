@@ -47,6 +47,11 @@ try:
 except ImportError:
     class SendCodeUnavailableError(Exception):  # type: ignore[no-redef]
         """Fallback placeholder if Telethon version lacks SendCodeUnavailableError."""
+try:
+    from telethon.errors import ApiIdPublishedFloodError
+except ImportError:
+    class ApiIdPublishedFloodError(Exception):  # type: ignore[no-redef]
+        """Fallback placeholder if Telethon version lacks ApiIdPublishedFloodError."""
 from telethon.sessions import StringSession
 
 from telegram import (
@@ -64,7 +69,7 @@ from telegram.ext import (
     filters,
 )
 
-from config import PERMANENT_OWNER_ID
+from config import PERMANENT_OWNER_ID, get_client_profile
 from database import Database
 from reactor import Reactor
 
@@ -169,18 +174,23 @@ def _sanitize_phone(raw: str | None) -> str | None:
 
 
 def _create_temp_client(
-    api_id: int | str, api_hash: str, session_str: str = ""
+    api_id: int | str,
+    api_hash: str,
+    session_str: str = "",
+    *,
+    phone: str | None = None,
+    account_id: str | None = None,
 ) -> TelegramClient:
-    """Build a temporary Telethon client with realistic Desktop parameters so
-    Telegram's anti-spam/login filter does not silently drop OTP delivery."""
+    """Build a temporary Telethon client with a deterministic, realistic
+    per-account fingerprint matching reactor.py so Telegram does not drop OTP
+    delivery or see a sudden device jump right after login."""
+    profile = get_client_profile(phone=phone, api_id=api_id, account_id=account_id)
     return TelegramClient(
         StringSession(session_str) if session_str else StringSession(),
         int(api_id),
         api_hash,
-        device_model="Desktop",
-        system_version="Windows 10",
-        app_version="4.16.30-x64",
         receive_updates=False,
+        **profile,
     )
 
 
@@ -227,6 +237,21 @@ def _otp_kb(resend_cb: str, cancel_cb: str) -> InlineKeyboardMarkup:
     ])
 
 
+def _format_wait_duration(seconds: int) -> tuple[str, str]:
+    """Return human-readable (English, Bangla) duration strings for FloodWait."""
+    sec = max(1, int(seconds))
+    if sec >= 60:
+        mins, rem = divmod(sec, 60)
+        if rem:
+            en = f"{sec}s (~{mins}m {rem}s)"
+            bn = f"{sec} সেকেন্ড (প্রায় {mins} মিনিট {rem} সেকেন্ড)"
+        else:
+            en = f"{sec}s ({mins}m)"
+            bn = f"{sec} সেকেন্ড ({mins} মিনিট)"
+        return en, bn
+    return f"{sec}s", f"{sec} সেকেন্ড"
+
+
 def _is_otp_options_exhausted(exc: Exception) -> bool:
     """Return True if *exc* indicates Telegram exhausted all OTP delivery options."""
     if isinstance(exc, SendCodeUnavailableError):
@@ -240,76 +265,121 @@ def _is_otp_options_exhausted(exc: Exception) -> bool:
 
 
 def _format_otp_error(exc: Exception, *, is_resend: bool = False) -> str:
-    """Return a clear, actionable error message for OTP / auth exceptions
-    without exposing raw Telethon RPC/InvokeWithoutUpdatesRequest stack strings."""
+    """Return a clear, actionable bilingual (Technical + Bangla meaning + next steps)
+    error message without exposing raw Telethon RPC/InvokeWithoutUpdatesRequest dumps."""
     if _is_otp_options_exhausted(exc):
         return (
-            "⚠️ *OTP Delivery Options Exhausted*\n\n"
-            "Telegram reported that all available OTP delivery methods for this phone "
-            "number have temporarily been used up.\n\n"
-            "*What you can do:*\n"
-            "• ⏳ Wait before retrying OTP or Resend on this same number.\n"
-            "• 📋 Use *Manual Session Paste* with an already-generated `StringSession`.\n"
-            "• 🔑 Try again later with a different *API ID / API Hash*.\n\n"
-            "💡 _If you already received an earlier code, you can still send it separated "
-            "with spaces or dashes (e.g. `12-34-5`), or tap Cancel / Back._"
+            "⚠️ *OTP Delivery Options Exhausted*\n"
+            "Telegram reported that all OTP delivery methods for this number were temporarily used up.\n\n"
+            "*বাংলা অর্থ:* টেলিগ্রাম থেকে এই নাম্বারে কোড পাঠানোর সব অপশন (App / SMS / Call) সাময়িকভাবে শেষ হয়ে গেছে।\n\n"
+            "*করণীয়:*\n"
+            "• ⏳ কিছু সময় অপেক্ষা করে আবার এই নাম্বারে চেষ্টা করুন।\n"
+            "• 📱 আপনার অফিসিয়াল Telegram অ্যাপে কোনো কোড এসেছে কিনা চেক করুন।\n"
+            "• 🔑 পরে ভিন্ন *API ID / API Hash* বা ভিন্ন নেটওয়ার্ক দিয়ে চেষ্টা করুন।\n"
+            "• 📋 অথবা আগে তৈরি করা `StringSession` দিয়ে *Manual Session Paste* অপশন ব্যবহার করুন।\n\n"
+            "💡 _আগে কোনো কোড পেয়ে থাকলে স্পেস বা ড্যাশ দিয়ে (যেমন: `12-34-5`) পাঠাতে পারেন, অথবা Cancel / Back চাপুন।_"
+        )
+    if isinstance(exc, FloodWaitError):
+        wait_en, wait_bn = _format_wait_duration(exc.seconds)
+        return (
+            f"⏳ *Telegram Rate Limit (FloodWait: {wait_en})*\n"
+            "Telegram temporarily rate-limited authentication requests.\n\n"
+            f"*বাংলা অর্থ:* অল্প সময়ে বেশি রিকোয়েস্ট পাঠানোর কারণে টেলিগ্রাম সাময়িকভাবে লিমিট (FloodWait) দিয়েছে। আপনাকে অন্তত *{wait_bn}* অপেক্ষা করতে হবে।\n\n"
+            "*করণীয়:*\n"
+            f"• ⏳ অন্তত *{wait_bn}* অপেক্ষা করে আবার চেষ্টা করুন (বারবার Resend চাপবেন না)।\n"
+            "• 📋 অথবা *Manual Session Paste* দিয়ে আগে তৈরি করা `StringSession` ব্যবহার করুন।"
+        )
+    if isinstance(exc, PhoneCodeInvalidError):
+        return (
+            "❌ *Invalid OTP Code*\n"
+            "The verification code you entered does not match.\n\n"
+            "*বাংলা অর্থ:* আপনি যে OTP কোডটি দিয়েছেন সেটি ভুল।\n\n"
+            "*করণীয়:*\n"
+            "• 🔍 Telegram অ্যাপ বা SMS-এ আসা সর্বশেষ কোডটি ভালোভাবে মিলিয়ে নিন।\n"
+            "• ✍️ কোডটি স্পেস বা ড্যাশ দিয়ে আলাদা করে আবার পাঠান (যেমন: `1 2 3 4 5` বা `12-34-5`)।"
         )
     if isinstance(exc, PhoneCodeExpiredError):
         return (
-            "⚠️ *OTP Code Expired*\n\n"
-            "The verification code has expired and cannot be resent on this attempt.\n\n"
-            "• ⏳ Wait a moment and start a fresh OTP login, or\n"
-            "• 📋 Use *Manual Session Paste* with an already-generated `StringSession`."
+            "⚠️ *OTP Code Expired*\n"
+            "The verification code has expired or was invalidated by Telegram.\n\n"
+            "*বাংলা অর্থ:* এই OTP কোডটির মেয়াদ শেষ হয়ে গেছে (অথবা সরাসরি চ্যাটে সাধারণ সংখ্যার মতো পাঠানোয় টেলিগ্রাম নিরাপত্তার কারণে কোডটি বাতিল করে দিয়েছে)।\n\n"
+            "*করণীয়:*\n"
+            "• 🔄 নতুন কোড পেতে *Resend OTP* চাপুন অথবা নতুন করে লগইন শুরু করুন।\n"
+            "• ✍️ নতুন কোড পেলে অবশ্যই স্পেস বা ড্যাশ দিয়ে পাঠান (যেমন: `12-34-5`), সরাসরি `12345` লিখবেন না।"
+        )
+    if isinstance(exc, PasswordHashInvalidError):
+        return (
+            "❌ *Incorrect 2FA Password*\n"
+            "Telegram rejected the Two-Step Verification cloud password.\n\n"
+            "*বাংলা অর্থ:* আপনার দেওয়া Two-Step Verification (2FA) ক্লাউড পাসওয়ার্ডটি সঠিক নয়।\n\n"
+            "*করণীয়:*\n"
+            "• 🔑 বড়/ছোট হাতের অক্ষর ও স্পেস মিলিয়ে সঠিক 2FA পাসওয়ার্ডটি আবার লিখুন।\n"
+            "• ⚙️ পাসওয়ার্ড ভুলে গিয়ে থাকলে Telegram অ্যাপের Settings → Privacy & Security থেকে রিসেট করে নিন।"
         )
     if isinstance(exc, PhoneNumberInvalidError):
         return (
-            "❌ *Invalid Phone Number*\n\n"
-            "Telegram rejected this phone number. Make sure it starts with `+` "
-            "and includes the country code (e.g. `+8801712345678`)."
+            "❌ *Invalid Phone Number*\n"
+            "Telegram rejected this phone number format.\n\n"
+            "*বাংলা অর্থ:* দেওয়া ফোন নাম্বারটির ফরম্যাট সঠিক নয় বা টেলিগ্রাম নাম্বারটি গ্রহণ করেনি।\n\n"
+            "*করণীয়:*\n"
+            "• 📞 অবশ্যই কান্ট্রি কোডসহ `+` দিয়ে পুরো নাম্বার লিখুন (যেমন: `+8801712345678`)।\n"
+            "• 🔍 কোনো ভুল ডিজিট আছে কিনা যাচাই করে আবার পাঠান।"
         )
     if isinstance(exc, PhoneNumberBannedError):
         return (
-            "❌ *Phone Number Banned*\n\n"
-            "This phone number is banned by Telegram and cannot be logged in."
+            "❌ *Phone Number Banned*\n"
+            "This phone number is banned or restricted on Telegram.\n\n"
+            "*বাংলা অর্থ:* এই ফোন নাম্বারটি টেলিগ্রামে ব্যান বা সীমাবদ্ধ (Banned/Restricted) করা আছে।\n\n"
+            "*করণীয়:*\n"
+            "• 📱 এই নাম্বার দিয়ে লগইন করা যাবে না — অন্য একটি সক্রিয় টেলিগ্রাম নাম্বার ব্যবহার করুন।\n"
+            "• 🛟 ব্যান তুলতে চাইলে অফিসিয়াল Telegram সাপোর্টে যোগাযোগ করুন।"
         )
-    if isinstance(exc, ApiIdInvalidError):
+    if isinstance(exc, (ApiIdInvalidError, ApiIdPublishedFloodError)):
         return (
-            "❌ *Invalid API ID / API Hash*\n\n"
-            "Telegram rejected these API credentials. Double-check your API ID and "
-            "API Hash at https://my.telegram.org."
+            "❌ *Invalid or Restricted API ID / API Hash*\n"
+            "Telegram rejected or restricted these API credentials.\n\n"
+            "*বাংলা অর্থ:* আপনার দেওয়া `API ID` বা `API Hash` ভুল, অথবা টেলিগ্রাম এই API ক্রেডেনশিয়ালটি সীমাবদ্ধ (Restricted) করেছে।\n\n"
+            "*করণীয়:*\n"
+            "• 🔑 https://my.telegram.org এ গিয়ে আপনার `API ID` এবং `API Hash` হুবহু মিলিয়ে নিন।\n"
+            "• 🆕 পাবলিক/শেয়ার্ড API ID হলে নিজের অ্যাকাউন্ট থেকে তৈরি নতুন `API ID / API Hash` ব্যবহার করুন।"
         )
     if isinstance(exc, AuthRestartError):
         return (
-            "❌ *Authorization Restart Required*\n\n"
-            "Telegram requested a fresh authorization flow. Please try again."
+            "⚠️ *Authorization Restart Required*\n"
+            "Telegram requested a fresh authorization session.\n\n"
+            "*বাংলা অর্থ:* টেলিগ্রাম সার্ভার এই লগইন প্রক্রিয়াটি নতুন করে শুরু করতে বলেছে।\n\n"
+            "*করণীয়:*\n"
+            "• 🔄 কিছু সেকেন্ড অপেক্ষা করে আবার নতুন করে অ্যাকাউন্ট যোগ বা রিবাইন্ড শুরু করুন।"
         )
-    if isinstance(exc, FloodWaitError):
+    if isinstance(exc, (asyncio.TimeoutError, ConnectionError, OSError)):
         return (
-            f"⏳ *Telegram Rate Limit (FloodWait)*\n\n"
-            f"Telegram asked you to wait *{exc.seconds} seconds* before requesting "
-            f"another OTP for this number.\n\n"
-            "• Wait and retry later, or\n"
-            "• 📋 Use *Manual Session Paste* with an already-generated `StringSession`."
-        )
-    if isinstance(exc, asyncio.TimeoutError):
-        return (
-            "❌ *Connection Timed Out*\n\n"
-            "Could not reach Telegram servers in time. Please try again."
+            "🌐 *Connection Timed Out / Network Error*\n"
+            "Could not reach Telegram servers in time or the connection dropped.\n\n"
+            "*বাংলা অর্থ:* নেটওয়ার্ক বা সার্ভারের ধীরগতির কারণে টেলিগ্রাম সার্ভারের সাথে সংযোগ বিচ্ছিন্ন হয়েছে বা সময় শেষ (Timeout) হয়ে গেছে।\n\n"
+            "*করণীয়:*\n"
+            "• 📶 ইন্টারনেট সংযোগ ও সার্ভারের অবস্থা চেক করুন।\n"
+            "• 🔄 কিছুক্ষণ পর আবার চেষ্টা করুন।"
         )
     if is_resend:
         return (
-            "⚠️ *Unable to Resend OTP*\n\n"
-            "Telegram could not send another OTP for this number right now — all "
-            "available delivery methods may be temporarily used up or restricted.\n\n"
-            "*What you can do:*\n"
-            "• ⏳ Wait before retrying OTP or Resend on the same number.\n"
-            "• 📋 Use *Manual Session Paste* with an already-generated `StringSession` "
-            "(or try a different *API ID / API Hash*)."
+            "⚠️ *Unable to Resend OTP*\n"
+            "Telegram could not deliver another OTP for this number right now.\n\n"
+            "*বাংলা অর্থ:* এই মুহূর্তে টেলিগ্রাম এই নাম্বারে পুনরায় OTP পাঠাতে পারেনি (কোড পাঠানোর অপশন সাময়িকভাবে শেষ বা সীমাবদ্ধ হতে পারে)।\n\n"
+            "*করণীয়:*\n"
+            "• ⏳ কিছু সময় অপেক্ষা করে আবার চেষ্টা করুন এবং অফিসিয়াল Telegram অ্যাপ চেক করুন।\n"
+            "• ✍️ আগে কোনো কোড পেয়ে থাকলে স্পেস বা ড্যাশ দিয়ে (যেমন: `12-34-5`) পাঠাতে পারেন।\n"
+            "• 📋 অথবা ভিন্ন *API ID / API Hash* ব্যবহার করুন কিংবা *Manual Session Paste* বেছে নিন।"
         )
     # Strip verbose Telethon RPC "(caused by InvokeWithoutUpdatesRequest(...))" tails.
     cleaned = re.sub(r"\s*\(caused by .*\)$", "", str(exc)).strip()
     safe_err = (cleaned or type(exc).__name__).replace("`", "'")
-    return f"❌ *Failed to send OTP:* `{safe_err}`"
+    return (
+        f"❌ *Authentication Error:* `{safe_err}`\n\n"
+        "*বাংলা অর্থ:* একটি অপ্রত্যাশিত ত্রুটির কারণে লগইন বা OTP প্রক্রিয়া সম্পন্ন করা যায়নি।\n\n"
+        "*করণীয়:*\n"
+        "• 🔍 আপনার ইন্টারনেট সংযোগ, `API ID / API Hash` এবং ফোন নাম্বার ঠিক আছে কিনা যাচাই করুন।\n"
+        "• 🔄 কিছুক্ষণ পর আবার চেষ্টা করুন, অথবা *Manual Session Paste* অপশন ব্যবহার করুন।"
+    )
 
 
 async def _resend_otp_code(client: TelegramClient, phone: str) -> Any:
@@ -329,9 +399,12 @@ async def _resend_otp_code(client: TelegramClient, phone: str) -> Any:
         PhoneNumberInvalidError,
         PhoneNumberBannedError,
         ApiIdInvalidError,
+        ApiIdPublishedFloodError,
         AuthRestartError,
         FloodWaitError,
         asyncio.TimeoutError,
+        ConnectionError,
+        OSError,
     ):
         raise
     except Exception as e:
@@ -1116,11 +1189,10 @@ async def _route_callback(query: Any, user_id: int, role: str | None, data: str)
                 reply_markup=_otp_kb("acc_add_resend_otp", "accounts"),
                 parse_mode="Markdown",
             )
-        except (FloodWaitError, asyncio.TimeoutError) as e:
-            log.warning("Auto-gen resend OTP throttled/timed out (%s): %s", type(e).__name__, e)
+        except (FloodWaitError, asyncio.TimeoutError, ConnectionError, OSError) as e:
+            log.warning("Auto-gen resend OTP throttled/network error (%s): %s", type(e).__name__, e)
             await query.edit_message_text(
-                _format_otp_error(e, is_resend=True)
-                + "\n\nYou can still enter a code you received or tap Cancel / Back.",
+                _format_otp_error(e, is_resend=True),
                 reply_markup=_otp_kb("acc_add_resend_otp", "accounts"),
                 parse_mode="Markdown",
             )
@@ -1141,6 +1213,7 @@ async def _route_callback(query: Any, user_id: int, role: str | None, data: str)
             PhoneNumberInvalidError,
             PhoneNumberBannedError,
             ApiIdInvalidError,
+            ApiIdPublishedFloodError,
             AuthRestartError,
         ) as e:
             log.warning("Auto-gen resend OTP fatal error (%s): %s", type(e).__name__, e)
@@ -1360,9 +1433,11 @@ async def _route_callback(query: Any, user_id: int, role: str | None, data: str)
         creds = _validate_api_credentials(acc.get("api_id"), acc.get("api_hash"))
         if creds is None:
             await query.edit_message_text(
-                "❌ *Invalid stored API credentials.*\n\n"
-                "The saved API ID or API Hash for this account is invalid.\n"
-                "Please delete and re-register this account with valid credentials from https://my.telegram.org.",
+                "❌ *Invalid Stored API ID / API Hash*\n"
+                "The saved API credentials for this account are invalid.\n\n"
+                "*বাংলা অর্থ:* এই অ্যাকাউন্টের সংরক্ষিত `API ID` বা `API Hash` সঠিক নয়।\n\n"
+                "*করণীয়:*\n"
+                "• অ্যাকাউন্টটি ডিলিট করে https://my.telegram.org থেকে সঠিক `API ID / API Hash` দিয়ে আবার রেজিস্টার করুন।",
                 reply_markup=InlineKeyboardMarkup([[_back_button(f"acc:{acc_id}")]]),
                 parse_mode="Markdown",
             )
@@ -1385,6 +1460,8 @@ async def _route_callback(query: Any, user_id: int, role: str | None, data: str)
                         api_id_int,
                         api_hash_clean,
                         existing_session,
+                        phone=acc.get("phone"),
+                        account_id=acc_id,
                     )
                     await asyncio.wait_for(test_client.connect(), timeout=_TEL_TIMEOUT)
                     authorized = await asyncio.wait_for(
@@ -1426,8 +1503,11 @@ async def _route_callback(query: Any, user_id: int, role: str | None, data: str)
                     else "no phone number is stored for this account"
                 )
                 await query.edit_message_text(
-                    f"❌ *Session expired* and {msg_detail}.\n\n"
-                    "Please delete and re-register the account with a valid international phone number.",
+                    f"❌ *Session Expired & Invalid/Missing Phone*\n"
+                    f"Reason: {msg_detail}.\n\n"
+                    "*বাংলা অর্থ:* এই অ্যাকাউন্টের সেশনটি মেয়াদোত্তীর্ণ হয়েছে এবং সঠিক ফোন নাম্বার সংরক্ষিত নেই।\n\n"
+                    "*করণীয়:*\n"
+                    "• অ্যাকাউন্টটি ডিলিট করে কান্ট্রি কোডসহ সঠিক নাম্বার (যেমন: `+8801712345678`) দিয়ে আবার যোগ করুন, অথবা *Manual Session Paste* ব্যবহার করুন।",
                     reply_markup=InlineKeyboardMarkup([[_back_button(f"acc:{acc_id}")]]),
                     parse_mode="Markdown",
                 )
@@ -1436,7 +1516,12 @@ async def _route_callback(query: Any, user_id: int, role: str | None, data: str)
             # Start fresh login flow with a single clean TelegramClient & phone_code_hash.
             fresh_client: TelegramClient | None = None
             try:
-                fresh_client = _create_temp_client(api_id_int, api_hash_clean)
+                fresh_client = _create_temp_client(
+                    api_id_int,
+                    api_hash_clean,
+                    phone=phone,
+                    account_id=acc_id,
+                )
                 await asyncio.wait_for(fresh_client.connect(), timeout=_TEL_TIMEOUT)
                 sent = await asyncio.wait_for(
                     fresh_client.send_code_request(phone), timeout=_TEL_TIMEOUT
@@ -1463,9 +1548,12 @@ async def _route_callback(query: Any, user_id: int, role: str | None, data: str)
                 PhoneNumberInvalidError,
                 PhoneNumberBannedError,
                 ApiIdInvalidError,
+                ApiIdPublishedFloodError,
                 AuthRestartError,
                 FloodWaitError,
                 asyncio.TimeoutError,
+                ConnectionError,
+                OSError,
             ) as e:
                 log.warning("Rebind: send_code_request error (%s): %s", type(e).__name__, e)
                 await _disconnect_quietly(fresh_client)
@@ -1534,11 +1622,10 @@ async def _route_callback(query: Any, user_id: int, role: str | None, data: str)
                 reply_markup=_otp_kb("acc_rebind_resend_otp", back_target),
                 parse_mode="Markdown",
             )
-        except (FloodWaitError, asyncio.TimeoutError) as e:
-            log.warning("Rebind resend OTP throttled/timed out (%s): %s", type(e).__name__, e)
+        except (FloodWaitError, asyncio.TimeoutError, ConnectionError, OSError) as e:
+            log.warning("Rebind resend OTP throttled/network error (%s): %s", type(e).__name__, e)
             await query.edit_message_text(
-                _format_otp_error(e, is_resend=True)
-                + "\n\nYou can still enter a code you received or tap Cancel / Back.",
+                _format_otp_error(e, is_resend=True),
                 reply_markup=_otp_kb("acc_rebind_resend_otp", back_target),
                 parse_mode="Markdown",
             )
@@ -1559,6 +1646,7 @@ async def _route_callback(query: Any, user_id: int, role: str | None, data: str)
             PhoneNumberInvalidError,
             PhoneNumberBannedError,
             ApiIdInvalidError,
+            ApiIdPublishedFloodError,
             AuthRestartError,
         ) as e:
             log.warning("Rebind resend OTP fatal error (%s): %s", type(e).__name__, e)
@@ -2379,9 +2467,11 @@ async def _route_text(msg: Any, user_id: int, state: dict) -> None:  # noqa: C90
         if creds is None:
             await _reset_user_state(user_id)
             await msg.reply_text(
-                "❌ *Invalid API ID or API Hash.*\n\n"
-                "API ID must be a positive integer and API Hash must be a non-empty string.\n"
-                "Please restart registration with valid credentials from https://my.telegram.org.",
+                "❌ *Invalid API ID or API Hash*\n"
+                "API ID must be a positive integer and API Hash must be a non-empty string.\n\n"
+                "*বাংলা অর্থ:* আপনার দেওয়া `API ID` বা `API Hash` সঠিক ফরম্যাটে নেই।\n\n"
+                "*করণীয়:*\n"
+                "• https://my.telegram.org থেকে সঠিক `API ID` ও `API Hash` নিয়ে আবার রেজিস্ট্রেশন শুরু করুন।",
                 reply_markup=InlineKeyboardMarkup([[_back_button("accounts")]]),
                 parse_mode="Markdown",
             )
@@ -2391,9 +2481,11 @@ async def _route_text(msg: Any, user_id: int, state: dict) -> None:  # noqa: C90
         phone = _sanitize_phone(text)
         if not phone:
             await msg.reply_text(
-                "❗ *Invalid phone number format.*\n\n"
-                "Please include the country code starting with `+`.\n"
-                "Examples: `+8801712345678` or `+1 555-123-4567`",
+                "❗ *Invalid Phone Number Format*\n"
+                "Include the country code starting with `+`.\n\n"
+                "*বাংলা অর্থ:* ফোন নাম্বারটির ফরম্যাট সঠিক নয়।\n\n"
+                "*করণীয়:*\n"
+                "• অবশ্যই `+` ও কান্ট্রি কোডসহ পুরো নাম্বার পাঠান (যেমন: `+8801712345678` বা `+1 555-123-4567`)।",
                 reply_markup=InlineKeyboardMarkup(
                     [[InlineKeyboardButton("❌ Cancel", callback_data="accounts")]]
                 ),
@@ -2411,7 +2503,7 @@ async def _route_text(msg: Any, user_id: int, state: dict) -> None:  # noqa: C90
                 f"📲 *Sending OTP to* `{phone}`…\nPlease wait ⏳",
                 parse_mode="Markdown",
             )
-            client = _create_temp_client(api_id_int, api_hash_clean)
+            client = _create_temp_client(api_id_int, api_hash_clean, phone=phone)
             await asyncio.wait_for(client.connect(), timeout=_TEL_TIMEOUT)
             sent = await asyncio.wait_for(
                 client.send_code_request(phone), timeout=_TEL_TIMEOUT
@@ -2457,9 +2549,12 @@ async def _route_text(msg: Any, user_id: int, state: dict) -> None:  # noqa: C90
             SendCodeUnavailableError,
             PhoneNumberBannedError,
             ApiIdInvalidError,
+            ApiIdPublishedFloodError,
             AuthRestartError,
             FloodWaitError,
             asyncio.TimeoutError,
+            ConnectionError,
+            OSError,
         ) as e:
             log.warning("Auto-gen: send_code_request error (%s): %s", type(e).__name__, e)
             await _disconnect_quietly(client)
@@ -2584,28 +2679,23 @@ async def _route_text(msg: Any, user_id: int, state: dict) -> None:  # noqa: C90
                 ),
                 parse_mode="Markdown",
             )
-        except PhoneCodeInvalidError:
+        except PhoneCodeInvalidError as e:
             await msg.reply_text(
-                "❌ *Invalid OTP code.*\n\n"
-                "Double-check the digits and enter them separated by spaces or dashes "
-                "(e.g. `1 2 3 4 5` or `12-34-5`), or tap *🔄 Resend OTP*:",
+                _format_otp_error(e),
                 reply_markup=_otp_kb("acc_add_resend_otp", "accounts"),
                 parse_mode="Markdown",
             )
             # Stay on reg_auto_otp step so user can re-enter.
-        except PhoneCodeExpiredError:
+        except PhoneCodeExpiredError as e:
             await msg.reply_text(
-                "❌ *OTP code expired.*\n\n"
-                "⚠️ Reminder: If you send raw digits directly in Telegram chat, Telegram "
-                "immediately invalidates the code for security.\n"
-                "Tap *🔄 Resend OTP* below to get a fresh code, then send it separated "
-                "with spaces or dashes (e.g. `12-34-5`).",
+                _format_otp_error(e),
                 reply_markup=_otp_kb("acc_add_resend_otp", "accounts"),
                 parse_mode="Markdown",
             )
-        except (FloodWaitError, asyncio.TimeoutError) as e:
+        except (FloodWaitError, asyncio.TimeoutError, ConnectionError, OSError) as e:
+            log.warning("Auto-gen OTP sign_in transient/rate error (%s): %s", type(e).__name__, e)
             await msg.reply_text(
-                _format_otp_error(e) + "\n\nPlease try again or tap ❌ Cancel.",
+                _format_otp_error(e),
                 reply_markup=_otp_kb("acc_add_resend_otp", "accounts"),
                 parse_mode="Markdown",
             )
@@ -2613,7 +2703,7 @@ async def _route_text(msg: Any, user_id: int, state: dict) -> None:  # noqa: C90
             log.exception("Auto-gen: sign_in failed")
             await _reset_user_state(user_id)
             await msg.reply_text(
-                f"❌ Login failed: `{e}`",
+                _format_otp_error(e),
                 reply_markup=InlineKeyboardMarkup([[_back_button("accounts")]]),
                 parse_mode="Markdown",
             )
@@ -2690,18 +2780,19 @@ async def _route_text(msg: Any, user_id: int, state: dict) -> None:  # noqa: C90
                 reply_markup=InlineKeyboardMarkup([[_back_button("accounts")]]),
                 parse_mode="Markdown",
             )
-        except PasswordHashInvalidError:
+        except PasswordHashInvalidError as e:
             await msg.reply_text(
-                "❌ *Wrong password.* Please try again:",
+                _format_otp_error(e),
                 reply_markup=InlineKeyboardMarkup(
                     [[InlineKeyboardButton("❌ Cancel", callback_data="accounts")]]
                 ),
                 parse_mode="Markdown",
             )
             # Stay on reg_auto_2fa step.
-        except (FloodWaitError, asyncio.TimeoutError) as e:
+        except (FloodWaitError, asyncio.TimeoutError, ConnectionError, OSError) as e:
+            log.warning("Auto-gen 2FA transient/rate error (%s): %s", type(e).__name__, e)
             await msg.reply_text(
-                _format_otp_error(e) + "\n\nPlease try again or tap ❌ Cancel.",
+                _format_otp_error(e),
                 reply_markup=InlineKeyboardMarkup(
                     [[InlineKeyboardButton("❌ Cancel", callback_data="accounts")]]
                 ),
@@ -2711,7 +2802,7 @@ async def _route_text(msg: Any, user_id: int, state: dict) -> None:  # noqa: C90
             log.exception("Auto-gen: 2FA sign_in failed")
             await _reset_user_state(user_id)
             await msg.reply_text(
-                f"❌ 2FA login failed: `{e}`",
+                _format_otp_error(e),
                 reply_markup=InlineKeyboardMarkup([[_back_button("accounts")]]),
                 parse_mode="Markdown",
             )
@@ -2808,27 +2899,22 @@ async def _route_text(msg: Any, user_id: int, state: dict) -> None:  # noqa: C90
                 ),
                 parse_mode="Markdown",
             )
-        except PhoneCodeInvalidError:
+        except PhoneCodeInvalidError as e:
             await msg.reply_text(
-                "❌ *Invalid OTP code.*\n\n"
-                "Double-check the digits and enter them separated by spaces or dashes "
-                "(e.g. `1 2 3 4 5` or `12-34-5`), or tap *🔄 Resend OTP*:",
+                _format_otp_error(e),
                 reply_markup=_otp_kb("acc_rebind_resend_otp", f"acc:{acc_id}"),
                 parse_mode="Markdown",
             )
-        except PhoneCodeExpiredError:
+        except PhoneCodeExpiredError as e:
             await msg.reply_text(
-                "❌ *OTP code expired.*\n\n"
-                "⚠️ Reminder: If you send raw digits directly in Telegram chat, Telegram "
-                "immediately invalidates the code for security.\n"
-                "Tap *🔄 Resend OTP* below to get a fresh code, then send it separated "
-                "with spaces or dashes (e.g. `12-34-5`).",
+                _format_otp_error(e),
                 reply_markup=_otp_kb("acc_rebind_resend_otp", f"acc:{acc_id}"),
                 parse_mode="Markdown",
             )
-        except (FloodWaitError, asyncio.TimeoutError) as e:
+        except (FloodWaitError, asyncio.TimeoutError, ConnectionError, OSError) as e:
+            log.warning("Rebind OTP sign_in transient/rate error (%s): %s", type(e).__name__, e)
             await msg.reply_text(
-                _format_otp_error(e) + "\n\nPlease try again or tap ❌ Cancel.",
+                _format_otp_error(e),
                 reply_markup=_otp_kb("acc_rebind_resend_otp", f"acc:{acc_id}"),
                 parse_mode="Markdown",
             )
@@ -2836,7 +2922,7 @@ async def _route_text(msg: Any, user_id: int, state: dict) -> None:  # noqa: C90
             log.exception("Rebind: sign_in failed")
             await _reset_user_state(user_id)
             await msg.reply_text(
-                f"❌ Login failed: `{e}`",
+                _format_otp_error(e),
                 reply_markup=InlineKeyboardMarkup([[_back_button(f"acc:{acc_id}")]]),
                 parse_mode="Markdown",
             )
@@ -2909,17 +2995,18 @@ async def _route_text(msg: Any, user_id: int, state: dict) -> None:  # noqa: C90
                 reply_markup=InlineKeyboardMarkup([[_back_button(f"acc:{acc_id}")]]),
                 parse_mode="Markdown",
             )
-        except PasswordHashInvalidError:
+        except PasswordHashInvalidError as e:
             await msg.reply_text(
-                "❌ *Wrong password.* Please try again:",
+                _format_otp_error(e),
                 reply_markup=InlineKeyboardMarkup(
                     [[InlineKeyboardButton("❌ Cancel", callback_data=f"acc:{acc_id}")]]
                 ),
                 parse_mode="Markdown",
             )
-        except (FloodWaitError, asyncio.TimeoutError) as e:
+        except (FloodWaitError, asyncio.TimeoutError, ConnectionError, OSError) as e:
+            log.warning("Rebind 2FA transient/rate error (%s): %s", type(e).__name__, e)
             await msg.reply_text(
-                _format_otp_error(e) + "\n\nPlease try again or tap ❌ Cancel.",
+                _format_otp_error(e),
                 reply_markup=InlineKeyboardMarkup(
                     [[InlineKeyboardButton("❌ Cancel", callback_data=f"acc:{acc_id}")]]
                 ),
@@ -2929,7 +3016,7 @@ async def _route_text(msg: Any, user_id: int, state: dict) -> None:  # noqa: C90
             log.exception("Rebind: 2FA sign_in failed")
             await _reset_user_state(user_id)
             await msg.reply_text(
-                f"❌ 2FA login failed: `{e}`",
+                _format_otp_error(e),
                 reply_markup=InlineKeyboardMarkup([[_back_button(f"acc:{acc_id}")]]),
                 parse_mode="Markdown",
             )
