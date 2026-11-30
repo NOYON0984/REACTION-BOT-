@@ -234,8 +234,11 @@ class Database:
         except Exception:
             log.exception("delete_account failed for %s", account_id)
 
-    def update_account_session(self, account_id: str, session_str: str) -> None:
-        """Replace the session string for an existing account and mark it active."""
+    def update_account_session(self, account_id: str, session_str: str) -> bool:
+        """Replace the session string for an existing account and mark it active.
+
+        Returns ``True`` on success, ``False`` if the database update failed.
+        """
         try:
             (
                 self.client.table("accounts")
@@ -243,8 +246,10 @@ class Database:
                 .eq("id", account_id)
                 .execute()
             )
+            return True
         except Exception:
             log.exception("update_account_session failed for %s", account_id)
+            return False
 
     # ── Master account management ─────────────────────────────────── #
 

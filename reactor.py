@@ -109,6 +109,12 @@ _MAX_RETRY_BACKOFF = 60.0
 # Timeout (seconds) for a single Telethon RPC call.
 _RPC_TIMEOUT = 15.0
 
+# Consistent Desktop client fingerprint (matches Auto Session Generator / Rebind
+# so Telegram does not see a sudden device-fingerprint jump right after login).
+_CLIENT_DEVICE_MODEL = "Desktop"
+_CLIENT_SYSTEM_VERSION = "Windows 10"
+_CLIENT_APP_VERSION = "4.16.30-x64"
+
 # How often (seconds) the keepalive loop checks client connectivity.
 _KEEPALIVE_INTERVAL = 60
 
@@ -420,15 +426,27 @@ class Reactor:
         acc_id = account["id"]
         is_master = account.get("is_master", False)
 
+        session_str = (account.get("session_str") or "").strip()
+        api_hash = (account.get("api_hash") or "").strip()
+        try:
+            api_id = int(str(account.get("api_id", "")).strip())
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid api_id for account {acc_id}") from exc
+        if api_id <= 0 or not api_hash or not session_str:
+            raise ValueError(f"Missing/invalid credentials or session_str for account {acc_id}")
+
         # Clean up any previously registered client for the same account ID.
         if acc_id in self.clients:
             await self.remove_client(acc_id)
 
-        session = StringSession(account["session_str"])
+        session = StringSession(session_str)
         client = TelegramClient(
             session,
-            int(account["api_id"]),
-            account["api_hash"],
+            api_id,
+            api_hash,
+            device_model=_CLIENT_DEVICE_MODEL,
+            system_version=_CLIENT_SYSTEM_VERSION,
+            app_version=_CLIENT_APP_VERSION,
             receive_updates=is_master,  # only master needs updates
         )
 
@@ -1163,16 +1181,25 @@ class Reactor:
             log.debug("auto_rebind: account %s not found in DB", acc_id[:8])
             return False
 
-        if not acc.get("session_str"):
+        session_str = (acc.get("session_str") or "").strip()
+        api_hash = (acc.get("api_hash") or "").strip()
+        try:
+            api_id = int(str(acc.get("api_id", "")).strip())
+        except (TypeError, ValueError):
+            return False
+        if api_id <= 0 or not api_hash or not session_str:
             return False
 
         client: TelegramClient | None = None
         try:
-            session = StringSession(acc["session_str"])
+            session = StringSession(session_str)
             client = TelegramClient(
                 session,
-                int(acc["api_id"]),
-                acc["api_hash"],
+                api_id,
+                api_hash,
+                device_model=_CLIENT_DEVICE_MODEL,
+                system_version=_CLIENT_SYSTEM_VERSION,
+                app_version=_CLIENT_APP_VERSION,
                 receive_updates=False,
             )
             await asyncio.wait_for(client.connect(), timeout=_RPC_TIMEOUT)
